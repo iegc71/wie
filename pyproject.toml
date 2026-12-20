@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wie"
+version = "0.1.0"
+description = "WordPress Integrity Engine: auditar, migrar, respaldar y mantener sitios WordPress"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12",
+    "rich>=13",
+    "prompt_toolkit>=3.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+wie = "wie.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["wie"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
