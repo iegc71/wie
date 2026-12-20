@@ -1,0 +1,33 @@
+# Salidas de ejecución y backups
+runs/
+backups/
+WIE-Backups/
+*.sql
+*.sql.gz
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.wpress
+
+# Secretos
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# macOS / editores
+.DS_Store
+.vscode/
+.idea/
