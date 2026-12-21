@@ -11,6 +11,7 @@ uv venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
 wie --version
 wie help
+wie como-migrar   # cómo preparar el respaldo para migrar un sitio
 pytest
 ```
 
