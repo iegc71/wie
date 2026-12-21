@@ -282,7 +282,7 @@ _SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$")
 # Sin `du`: medir cada wp-content en el descubrimiento hacía esperar minutos en
 # silencio; el tamaño se medirá solo del sitio elegido, en el siguiente paso.
 _EXPORTAR_REMOTE_SCRIPT = """
-find "$HOME" -maxdepth 5 \\
+find -H "$HOME" -maxdepth 5 \\
   \\( -path "$HOME/mail" -prune \\) -o \\
   \\( -path "$HOME/.cache" -prune \\) -o \\
   -type f -name wp-config.php -print 2>/dev/null | head -n 50 | while IFS= read -r cfg; do
