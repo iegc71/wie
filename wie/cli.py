@@ -124,6 +124,11 @@ COMMANDS: list[tuple[str, str, str]] = [
         "Descubre por SSH los sitios WordPress de un servidor y los lista para elegir",
         "wie exportar usuario@servidor -i ~/.ssh/clave.key -p 22",
     ),
+    (
+        "importar",
+        "Importa el zip de exportar en un VPS con WordPress limpio (prefijo, URL, cachés, Redis y DNS)",
+        "wie importar ~/Downloads/sitio.com.zip usuario@IP -i ~/.ssh/clave.key --dominio sitio.com",
+    ),
 ]
 
 # Pasos para preparar a mano el respaldo que luego consume `wie import`:
@@ -1583,3 +1588,7 @@ def exportar_command(
 
     if not candidates:
         raise typer.Exit(code=2)
+
+
+# Registra `wie importar` (módulo aparte; reutiliza los helpers de arriba).
+from wie import importar as _importar  # noqa: E402,F401
