@@ -157,3 +157,24 @@ De cada candidato se muestra dominio, ruta y versión de WordPress (si se puede 
   error de `--json` (falta el destino) volvía a salir con `_error_echo`
   (rojo por stderr); vuelve a ser JSON limpio por stdout.
 - 47 tests (3 nuevos de paleta).
+
+### Barra de wp-content con valores reales: opción 1 (19:xx)
+
+- La vía principal (el servidor comprime con `tar | gzip -1`) tenía la
+  barra indeterminada: solo se conocían los bytes ya comprimidos que
+  llegaban, sin total posible.
+- Opción 1 aplicada: el total sin comprimir se pide al servidor con
+  `du -sb` (como ya hacía la vía de reserva) y el Mac descomprime el flujo
+  gzip **solo para contar** los bytes sin comprimir que van llegando; esos
+  bytes se descartan (no se guardan ni se recomprimen). Descomprimir para
+  contar cuesta una fracción de comprimir, así que ni la red ni la CPU del
+  Mac cambian de forma apreciable.
+- Detalles: el conteo se topa en el total (el tar añade cabeceras y
+  padding sobre el tamaño de los ficheros que mide `du`), y al terminar
+  con éxito la barra se cierra en el total exacto. Si `du` falla o no
+  existe, el total queda en None y la barra cuenta bytes reales sin %.
+- Coste nuevo: una pasada de `du -sb` sobre wp-content antes del streaming
+  (en un sitio grande, unos segundos de estadística de ficheros).
+- Verificado: 48 tests (1 nuevo: la barra de la vía tar.gz llega al total
+  y el zip guarda el flujo sin recomprimir) y una PTY con un falso
+  servidor por trozos llega al 100 %.

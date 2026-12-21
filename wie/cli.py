@@ -14,6 +14,7 @@ import time
 import sys
 import gzip
 import zipfile
+import zlib
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -708,14 +709,20 @@ def _stream_wp_content_targz_to_zip(
     dest_zip: Path,
     progress: Progress | None = None,
     task_id=None,
+    total: int | None = None,
 ) -> None:
     """Comprime en el servidor en streaming y guarda el flujo sin recomprimir.
 
     `tar cf - | gzip -1` (con pipefail vía bash) envía `wp-content.tar.gz`
     ya comprimido por SSH; en el Mac esos bytes se guardan tal cual como
     única entrada del zip destino. Ni el Mac comprime ni se crea fichero
-    temporal alguno en el servidor. El total no se conoce de antemano:
-    la barra cuenta bytes comprimidos recibidos, sin % inventado.
+    temporal alguno en el servidor.
+
+    La barra usa valores reales: `total` es el tamaño sin comprimir en el
+    servidor (`du -sb`) y aquí el flujo se descomprime solo para contar
+    los bytes sin comprimir que van llegando — se descartan, no se guardan
+    ni se recomprimen. Descomprimir para contar cuesta una fracción de
+    comprimir. Si `total` es None, la barra cuenta sin porcentaje.
     """
     inner = (
         f"set -o pipefail; tar cf - -C {shlex.quote(remote_root)} wp-content "
@@ -735,6 +742,9 @@ def _stream_wp_content_targz_to_zip(
             info.compress_type = zipfile.ZIP_STORED
             info.external_attr = 0o644 << 16
             received = 0
+            counted = 0
+            counting = True
+            decompressor = zlib.decompressobj(wbits=31)
             try:
                 with zipfile.ZipFile(dest_zip, "w") as zf, zf.open(
                     info, mode="w", force_zip64=True
@@ -745,8 +755,24 @@ def _stream_wp_content_targz_to_zip(
                             break
                         out.write(chunk)
                         received += len(chunk)
-                        if progress is not None and task_id is not None:
-                            progress.update(task_id, completed=received)
+                        if counting:
+                            try:
+                                counted += len(decompressor.decompress(chunk))
+                            except zlib.error:
+                                counting = False
+                        if (
+                            counting
+                            and progress is not None
+                            and task_id is not None
+                        ):
+                            completed = counted
+                            if total is not None:
+                                # El tar añade cabeceras/padding sobre `du`:
+                                # la barra no pasa del total real.
+                                completed = min(completed, total)
+                            progress.update(task_id, completed=completed)
+                    if counting:
+                        counted += len(decompressor.flush())
             except BaseException:
                 proc.terminate()
                 raise
@@ -766,6 +792,13 @@ def _stream_wp_content_targz_to_zip(
                     f"(código {returncode}){hint}. Revisa la conexión, el espacio "
                     "en el servidor y vuelve a ejecutar."
                 )
+            if (
+                counting
+                and total is not None
+                and progress is not None
+                and task_id is not None
+            ):
+                progress.update(task_id, completed=total)
     except FileNotFoundError as exc:
         raise _ExportDownloadError(
             "no se encontró el comando 'ssh' al leer wp-content del servidor. "
@@ -1184,11 +1217,14 @@ def _download_pieces(
             if _remote_has_tar_gzip(servidor, ssh_opts):
                 # Comprime el hosting en streaming; el Mac solo guarda los
                 # bytes ya comprimidos (CPU local casi nula, red comprimida).
+                # La barra cuenta bytes sin comprimir reales: total con
+                # `du -sb` en el servidor y conteo descomprimiendo aquí.
+                total = _remote_wp_content_size(servidor, ssh_opts, remote_root)
                 task = progress.add_task(
-                    "Descargando y comprimiendo wp-content", total=None
+                    "Descargando y comprimiendo wp-content", total=total
                 )
                 _stream_wp_content_targz_to_zip(
-                    servidor, ssh_opts, remote_root, dest_zip, progress, task
+                    servidor, ssh_opts, remote_root, dest_zip, progress, task, total
                 )
             else:
                 total = _remote_wp_content_size(servidor, ssh_opts, remote_root)

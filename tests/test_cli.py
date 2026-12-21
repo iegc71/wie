@@ -17,6 +17,7 @@ from wie.cli import (
     _DbDumpProgress,
     _parse_table_sizes,
     _stream_wp_content_to_zip,
+    _stream_wp_content_targz_to_zip,
     _parse_preflight,
     _remote_db_export_script,
     _is_subsequence,
@@ -770,6 +771,32 @@ def test_stream_tar_alimenta_la_barra_y_escribe_el_zip(monkeypatch, tmp_path):
     assert state.total == 5
     with zipfile.ZipFile(dest_zip) as zf:
         assert zf.read("wp-content/uploads/hola.txt") == b"hola\n"
+
+
+def test_stream_targz_barra_con_total_real_sin_comprimir(monkeypatch, tmp_path):
+    # Opción 1: el servidor comprime, pero la barra cuenta bytes SIN
+    # comprimir reales (descomprimiendo el flujo solo para contar) contra
+    # el total del servidor (`du -sb`), y llega al 100 % al terminar. El
+    # zip guarda el flujo tal cual (ZIP_STORED), sin recomprimir.
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda cmd, **kw: _FakeTarProc(cmd)
+    )
+    dest_zip = tmp_path / "codelisto.com.zip"
+    total = len(_fake_tar_bytes())
+    with _make_progress() as progress:
+        task = progress.add_task(
+            "Descargando y comprimiendo wp-content", total=total
+        )
+        _stream_wp_content_targz_to_zip(
+            "user@host", ["-o", "ControlPath=x"], "/site", dest_zip,
+            progress, task, total,
+        )
+        state = progress.tasks[task]
+    assert state.completed == state.total == total
+    with zipfile.ZipFile(dest_zip) as zf:
+        info = zf.getinfo("wp-content.tar.gz")
+        assert info.compress_type == zipfile.ZIP_STORED
+        assert gzip.decompress(zf.read("wp-content.tar.gz")) == _fake_tar_bytes()
 
 
 def test_exportar_sin_tar_gzip_comprime_en_local(monkeypatch, tmp_path):
