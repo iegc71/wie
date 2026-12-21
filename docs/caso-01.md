@@ -22,6 +22,10 @@ Nunca se anotan aquí contraseñas, salts, claves ni datos personales.
 | 2026-12-21 | Descubrimiento híbrido del sitio en el servidor SSH: si se da el dominio, se busca directo; si no, se listan los candidatos WordPress y se elige uno. | En un VPS WordOps descubrir es barato (`wo site list`); en un shared hosting con SSH limitado, dar el dominio ahorra un escaneo lento o no permitido. |
 | 2026-12-21 | El respaldo baja por piezas (`wp-content` con rsync, BD exportada por stdout y `wp-config.php`) y el zip final se arma en el Mac. Nada se escribe en el servidor origen. | Cumple «nunca escribir en el origen» y permite reanudar con rsync si la descarga se corta. |
 | 2026-12-21 | El comando se llama `wie exportar`. `wie pull` y `wie push` se reservan para una fase posterior basada en un plugin. | `pull`/`push` (BRIEFING.md §23.2) implican sincronizar con instalación en el sitio; exportar por SSH es solo obtener el respaldo. |
+| 2026-12-21 | El comando de importación se llama `wie importar` (en español, como `wie exportar`). Destino: un VPS por SSH con un WordPress limpio ya instalado. | Coherencia de nombres; el caso real es OCI + WordOps. |
+| 2026-12-21 | El prefijo de tablas se puede cambiar (p. ej. de `wp_` a otro) y se hace en la BD después de importar (`RENAME TABLE` + claves internas en options/usermeta), no reescribiendo el texto del SQL. | Reescribir el volcado puede corromper contenido que contenga «wp_». |
+| 2026-12-21 | El respaldo del WordPress limpio del VPS (SQL y `wp-config.php`) se guarda en el propio VPS, fuera de la raíz web (`wie-backups/`), junto a `wp-content-initial`. | Revertir rápido sin exponer nada por web. |
+| 2026-12-21 | Todo lo de solo lectura primero; luego un resumen del plan y una sola confirmación [s/n] antes de cambiar nada en el VPS. | Control sin preguntar en cada paso. |
 
 ## Pasos realizados
 
@@ -39,6 +43,8 @@ Nunca se anotan aquí contraseñas, salts, claves ni datos personales.
 | Explicar cómo preparar el respaldo: localizar `wp-config.php`, comprimir `wp-content`, exportar la BD y juntarlo todo en un zip | `wie como-migrar` (ayuda; el zip se pasa luego a `wie import`) | No | Creado (texto y `--json`, con tests) |
 | Preguntar si existe el respaldo y comprobar sus tres piezas | `wie import` (asistente inicial) | No | Pendiente. La comprobación la hará `wie import` al recibir el zip; antes, este paso manual queda pendiente de tus respuestas. |
 | Obtener el respaldo por SSH y descargarlo en zip | `wie exportar` | No (la BD sale por stdout; el zip se arma en el Mac) | Creado: descubrimiento, selección con sugerencia y descarga por piezas con zip final en la ubicación elegida (defecto: Descargas). Falta la primera prueba real |
+| Importar el respaldo en un VPS con WordPress limpio: respaldar lo inicial, sustituir `wp-content` y la BD, prefijo, URLs y DNS | `wie importar` | Sí, tras una confirmación | Diseñado (ver «Diseño de `wie importar`»); sin programar |
+| Comprobar si el dominio apunta a la IP del VPS y explicar registro A o nameservers | `wie importar` (paso final) y luego `wie check-dns` | No | Diseñado |
 
 ## Diseño de `wie exportar` (respaldo por SSH, sin escribir en el origen)
 
@@ -178,3 +184,66 @@ De cada candidato se muestra dominio, ruta y versión de WordPress (si se puede 
 - Verificado: 48 tests (1 nuevo: la barra de la vía tar.gz llega al total
   y el zip guarda el flujo sin recomprimir) y una PTY con un falso
   servidor por trozos llega al 100 %.
+
+## Diseño de `wie importar` (respaldo → VPS con WordPress limpio)
+
+Uso previsto: `wie importar <zip> <usuario@ip|alias> [-i clave] [-p puerto] [--dominio ejemplo.com] [--json]`. Lo que falte se pregunta. `--json` solo devuelve el plan (fases A y B) y nunca aplica cambios.
+
+Avisos iniciales: hace falta un WordPress **limpio** ya instalado en el VPS, acceso SSH, la IP del VPS y el dominio del sitio. Si el dominio nuevo no coincide con el del respaldo, se corrigen las URL de la BD.
+
+### Fase A: el zip en el Mac (solo lectura)
+
+1. Verificar el zip: `respaldo.sql.gz`, `wp-config.php` y `wp-content.tar.gz` (o `wp-content/` suelto, de la vía de reserva de `exportar`). Comprobar CRC, final del tar, marca «Dump completed» del SQL y rutas peligrosas en el tar (`../`, absolutas). Se calcula también el tamaño descomprimido de `wp-content` para comprobar el espacio en disco.
+2. Del `wp-config.php` del respaldo solo se lee `$table_prefix`. Las credenciales no se leen ni se muestran.
+3. Dominio de origen: por defecto, el nombre del zip (`codelisto.com.zip` → `codelisto.com`), con confirmación. Tras importar se comprueba con `wp option get siteurl`.
+
+### Fase B: el VPS (solo lectura)
+
+4. Conexión SSH multiplexada (la passphrase se pide una vez) y detección del panel: WordOps (`wo`) o cPanel/otro.
+5. Encontrar el sitio por el dominio, reutilizando el descubrimiento de `exportar`. En WordOps la raíz es `/var/www/<dominio>/htdocs` y `wp-config.php` está fuera de ella (`/var/www/<dominio>/wp-config.php`); en cPanel suele estar en la raíz.
+6. Del VPS se toman el prefijo, la versión de WordPress y PHP, WP-CLI, el usuario web (`www-data` en WordOps), si hace falta `sudo` (`sudo -n true`) y el espacio libre.
+7. Comprobar que la instalación está limpia: número de entradas, plugins y usuarios. Si no lo está, se avisa en rojo y no se sigue sin confirmación expresa.
+8. Prefijo final: `Prefijo de tablas [<del respaldo>]:`. Se valida `^[A-Za-z0-9_]+_$` y, si se queda en `wp_`, se recomienda cambiarlo.
+9. Administrador nuevo: `¿Quieres agregar un usuario administrador? [s/n]`. Con «s» se pide:
+   - usuario: `^[A-Za-z0-9._@-]+$`, sin espacios;
+   - email: formato válido;
+   - clave: **mínimo 8 caracteres**. Se escribe dos veces, sin eco (como `getpass`), y no se muestra ni se guarda en ningún sitio. Si no cumple o las dos no coinciden, se vuelve a pedir.
+   Aquí solo se recogen los datos: si existe o no se sabe después de importar, porque los usuarios vienen de la BD del respaldo.
+10. Resumen del plan (origen y destino, prefijo, cambio de URL sí/no, administrador nuevo sí/no, espacio, qué queda para revertir) y **una sola confirmación [s/n]**.
+
+### Fase C: cambios en el VPS (tras confirmar)
+
+11. **Respaldo inicial** en `<carpeta del sitio>/wie-backups/<fecha>/`, fuera de la raíz web y con permisos 600: `wp db export` del WordPress limpio y una copia de su `wp-config.php`. Se comprueba que el volcado no esté vacío y tenga la marca de cierre.
+12. `wp-content` → `wp-content-initial`, con `mv`, que es instantáneo. Si ya existe, se pregunta, sin sobrescribir.
+13. Subir `wp-content` **en streaming**: el `wp-content.tar.gz` sale del zip local por SSH y el VPS hace `tar xzf -` en la raíz (con `--no-same-owner`), sin zip ni temporales en el VPS. La barra avanza por bytes reales. Después: dueño = usuario web y permisos 755/644.
+14. Vaciar la BD (borrar todas sus tablas) e importar en streaming: `respaldo.sql.gz` → SSH → `gunzip | wp db import -`. La barra avanza por tablas o bytes reales.
+15. Prefijo: si cambia, `RENAME TABLE` de todas las tablas del prefijo antiguo y actualizar las claves que lo llevan dentro: `option_name` en options (`<prefijo>user_roles`) y `meta_key` en usermeta (`<prefijo>capabilities`, `<prefijo>user_level`, …), escapando `_` en `LIKE`. Al final, `wp config set table_prefix <nuevo> --type=variable`. Las credenciales y los salts del VPS no se tocan. Las constantes propias del respaldo que falten se listan, solo por nombre, para decidir aparte.
+16. URL, si el dominio cambia: primero `wp search-replace` con `--dry-run` (se muestra el número de cambios) y después el real, con `--all-tables-with-prefix --precise`. Se sustituye `//origen` por `//destino` y también la forma JSON `\/\/origen` (la usan Divi y Elementor). `home` y `siteurl` toman el esquema del VPS (https si tiene SSL).
+17. Administrador (si se pidió), después del prefijo y de las URL:
+    - Si el usuario y el email no existen: `wp user create <usuario> <email> --role=administrator --prompt=user_pass`. La clave entra por **stdin**, así que no aparece en la lista de procesos del VPS (`ps`) ni en el historial.
+    - Si el usuario ya existe: `El usuario '<usuario>' ya existe (rol: <rol>). ¿Quieres sobrescribir su clave? [s/n]`. Con «s» se usa `wp user update <usuario> --prompt=user_pass` (también por stdin). Si no era administrador, se pregunta aparte `¿Darle también el rol de administrador? [s/n]`. Con «n» no se toca nada y se sigue.
+    - Si el email pertenece a otro usuario: se avisa y se pide otro email o se omite el paso. WordPress no admite dos usuarios con el mismo email.
+    - El resultado se informa sin la clave: «Administrador '<usuario>' creado» o «clave actualizada».
+18. Cachés: `wp cache flush`, `wp rewrite flush`, `wo clean --all` en WordOps y vaciar `wp-content/et-cache` (caché de Divi con URL absolutas; se regenera).
+19. Validar desde el Mac **antes del DNS**: `curl --resolve <dominio>:443:<IP>` (y :80). Se espera un 200/301 sin «Error establishing a database connection» ni errores fatales. Además, `wp core is-installed`.
+20. Si falla algo o se cancela con Ctrl+C en esta fase, se ofrece **revertir** con una confirmación: restaurar la BD del paso 11, volver a poner `wp-content-initial` y restaurar `wp-config.php`.
+
+### Fase D: DNS (solo lectura)
+
+21. Resolver A/AAAA de `<dominio>` y `www.<dominio>` con un resolutor público (`dig @1.1.1.1`) y comparar con la IP del VPS (si se usó un alias, se saca de `ssh -G`). Si la IP es de Cloudflare (proxy), se dice así.
+22. Si no coincide: «La migración está hecha, pero el dominio apunta a X». Luego se pregunta **cómo gestiona el DNS tu proveedor de dominio** y se explica el caso elegido:
+    - **Registro A** (el DNS sigue en el proveedor): en su panel, `A @ → <IP>` y `A www → <IP>` (o `CNAME www → <dominio>`). El correo (MX, SPF) no se toca. Tarda en propagarse lo que diga el TTL: de minutos a horas.
+    - **Nameservers** (el DNS pasa a otro servicio, p. ej. Cloudflare u OCI DNS): antes hay que recrear allí **todos** los registros (A, MX, TXT/SPF, DKIM), o se cae el correo. La propagación puede tardar hasta 24-48 h.
+23. Cuando el DNS apunte bien: SSL con `wo site update <dominio> --le` (WordOps).
+
+### Qué queda en el VPS (a propósito)
+
+Solo `wie-backups/<fecha>/` y `wp-content-initial`, para poder revertir. Al terminar, sin errores: `¿Borrar ya el respaldo inicial y wp-content-initial? [s/n]` (por defecto, no: mejor tras revisar el sitio). No se crea ningún otro temporal: el zip nunca se sube entero.
+
+### Fuera de este primer alcance
+
+`wie malware scan` sobre el respaldo antes de subirlo (paso 3 del caso; el comando aún no existe), fusionar valores de constantes de `wp-config.php`, multisite y formatos de plugins de backup (.wpress, Duplicator).
+
+### Datos que faltan para el caso real
+
+Comando o alias SSH del VPS, dominio destino y confirmación de que el WordPress del VPS está limpio.
