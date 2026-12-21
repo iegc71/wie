@@ -43,8 +43,8 @@ Nunca se anotan aquí contraseñas, salts, claves ni datos personales.
 | Explicar cómo preparar el respaldo: localizar `wp-config.php`, comprimir `wp-content`, exportar la BD y juntarlo todo en un zip | `wie como-migrar` (ayuda; el zip se pasa luego a `wie import`) | No | Creado (texto y `--json`, con tests) |
 | Preguntar si existe el respaldo y comprobar sus tres piezas | `wie import` (asistente inicial) | No | Pendiente. La comprobación la hará `wie import` al recibir el zip; antes, este paso manual queda pendiente de tus respuestas. |
 | Obtener el respaldo por SSH y descargarlo en zip | `wie exportar` | No (la BD sale por stdout; el zip se arma en el Mac) | Creado: descubrimiento, selección con sugerencia y descarga por piezas con zip final en la ubicación elegida (defecto: Descargas). Falta la primera prueba real |
-| Importar el respaldo en un VPS con WordPress limpio: respaldar lo inicial, sustituir `wp-content` y la BD, prefijo, URLs y DNS | `wie importar` | Sí, tras una confirmación | Diseñado (ver «Diseño de `wie importar`»); sin programar |
-| Comprobar si el dominio apunta a la IP del VPS y explicar registro A o nameservers | `wie importar` (paso final) y luego `wie check-dns` | No | Diseñado |
+| Importar el respaldo en un VPS con WordPress limpio: respaldar lo inicial, sustituir `wp-content` y la BD, prefijo, URLs y DNS | `wie importar` | Sí, tras una confirmación | Creado (ver «Diseño de `wie importar`» y su «Estado»), con tests; falta la primera importación real |
+| Comprobar si el dominio apunta a la IP del VPS y explicar registro A o nameservers | `wie importar` (paso final) y luego `wie check-dns` | No | Creado en `wie importar`; `wie check-dns` pendiente |
 
 ## Diseño de `wie exportar` (respaldo por SSH, sin escribir en el origen)
 
@@ -244,6 +244,21 @@ Solo `wie-backups/<fecha>/` y `wp-content-initial`, para poder revertir. Al term
 
 `wie malware scan` sobre el respaldo antes de subirlo (paso 3 del caso; el comando aún no existe), fusionar valores de constantes de `wp-config.php`, multisite y formatos de plugins de backup (.wpress, Duplicator).
 
-### Datos que faltan para el caso real
+### Estado (2026-12-22): programado, con cambios sobre el diseño
 
-Comando o alias SSH del VPS, dominio destino y confirmación de que el WordPress del VPS está limpio.
+- **Orden de la fase C.** Tras el prefijo (15) se comprueba que WordPress carga, antes de las URL (16). Un `object-cache.php` o `advanced-cache.php` del hosting antiguo (LiteSpeed) rompe cualquier orden de WP-CLI; si pasa, se ofrece renombrarlo a `.wie-off`.
+- **Cachés (18).** También `wp transient delete --all`. No se ejecuta `wp rewrite flush`.
+- **Redis.** Prueba con datos reales: `wp_cache_set` en un proceso y `wp_cache_get` en otro. Resultado: persistente, activa sin persistir, o el sitio no la usa (y entonces se indica cómo activarla).
+- **Revertir (20).** Con Ctrl+C o un error se pregunta; con el terminal cerrado o SIGTERM se revierte solo. Después se ofrece borrar el respaldo inicial, para no dejar restos.
+- **WP-CLI** es obligatorio en el VPS.
+
+Pruebas de punta a punta con un VPS simulado en local (WordPress y MySQL reales): importación completa con cambio de dominio, prefijo y administrador; fallo al importar la BD con reversión; drop-in de LiteSpeed roto; y SIGTERM durante la importación, con reversión automática.
+
+Aprendido:
+
+- **`/var/www` puede ser un enlace** (2026-12-22). En el VPS real apunta a `/mnt/sites` y `wie importar` decía «no encontré ningún WordPress»: `find` no entra en un punto de partida enlazado, ni con sudo. Ahora usa `find -H`, también en `exportar`. Además detecta WordOps, y el error distingue si está instalado o no.
+- Un zip hecho a mano con el `tar` de macOS puede traer `._wp-content` (AppleDouble) y se rechaza como ruta peligrosa. Se evita con `COPYFILE_DISABLE=1`. Los de `wie exportar` comprimidos en el servidor no lo traen.
+
+### Caso real: comprobado en el VPS (solo lectura, `--json`)
+
+WordPress 7.2 limpio en `/var/www/codelisto.com/htdocs` (WordOps, `www-data` por sudo), Redis activo y 46 GB libres. El respaldo pasa la verificación: 897 tablas, 52.634 ficheros y prefijo `codeli_`. El dominio es el mismo, así que no hay que cambiar URL. Falta lanzar la importación.

@@ -17,17 +17,23 @@ Comandos que ya funcionan:
 |---|---|
 | `wie --version` | Muestra la versión. |
 | `wie help` | Lista los comandos con descripción y ejemplos. |
-| `wie como-migrar` | Explica, paso a paso, cómo preparar a mano el respaldo (wp-config.php + wp-content + base de datos) y cómo entregarlo a `wie import`. |
+| `wie como-migrar` | Explica, paso a paso, cómo preparar a mano el respaldo (wp-config.php + wp-content + base de datos) y cómo juntarlo en un zip. |
 | `wie exportar <servidor>` | Descubre por SSH los WordPress de un servidor, eliges uno y descarga su respaldo en un zip con el nombre del sitio. |
+| `wie importar <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 
-Pendiente (en planificación, ver BRIEFING.md): `wie import`, `wie scan`,
-`wie malware scan` y `wie check-dns`.
+Pendiente (en planificación, ver BRIEFING.md): `wie scan`, `wie malware scan`
+y `wie check-dns`.
+
+`wie importar` está probado de punta a punta con un VPS simulado en local. En
+un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
 
 ## Instalación
 
 Requisitos: Python 3.11+ y [uv](https://docs.astral.sh/uv/). Para
 `wie exportar` hacen falta además OpenSSH (`ssh`/`scp`) en el Mac con el que
 ejecutes; en el servidor, WP-CLI es opcional (hay vía nativa con `mysqldump`).
+`wie importar` usa además `curl` y `dig` en el Mac, y WP-CLI es obligatorio en
+el VPS.
 
 En el entorno de desarrollo del proyecto:
 
@@ -109,6 +115,57 @@ no hay ANSI y `--json` no se ensucia.
 > El zip contiene `wp-config.php` y la base de datos: contiene secretos.
 > Guárdalo en un lugar seguro; no lo subas a git ni lo compartas.
 
+## `wie importar`
+
+Lleva el zip de `wie exportar` a un VPS por SSH, sobre un WordPress recién
+instalado, y sustituye su `wp-content` y su base de datos:
+
+```bash
+wie importar ~/Downloads/ejemplo.com.zip usuario@IP -i ~/.ssh/mi-clave -d ejemplo.com
+wie importar                         # pregunta lo que falte
+wie importar ejemplo.com.zip mi-alias-ssh -d ejemplo.com --json   # solo el plan
+```
+
+Antes de empezar, el VPS necesita:
+
+- un WordPress **limpio** ya instalado (en WordOps:
+  `sudo wo site create ejemplo.com --wp`): su contenido se sustituye;
+- acceso SSH con el usuario dueño del sitio, con `sudo` sin contraseña o como root;
+- WP-CLI (`wp`), `tar` y `gzip`.
+
+Busca el sitio en el home, `/var/www` (aunque sea un enlace a otro disco) y
+`/home`, con `wp-config.php` en la raíz (cPanel) o fuera de ella (WordOps).
+
+Flujo:
+
+1. **Comprobaciones, en solo lectura.** Revisa el zip entero (CRC, volcado
+   completo, rutas peligrosas) y el VPS (permisos, espacio, prefijo, si el
+   WordPress está limpio, WordOps y Redis).
+2. **Preguntas.** Prefijo de tablas (puedes cambiar `wp_` por otro) y si
+   quieres un usuario administrador: usuario, email y clave de 8 caracteres o
+   más. Si el usuario ya existe, pregunta si quieres sobrescribir su clave.
+3. **Resumen y una sola confirmación `[s/n]`.** Hasta aquí no se ha cambiado
+   nada en el VPS.
+4. **Cambios.** Guarda la base de datos y el `wp-config.php` iniciales fuera
+   de la carpeta web, renombra `wp-content` a `wp-content-initial`, sube el
+   nuevo en streaming (sin temporales en el VPS), vacía e importa la base de
+   datos y ajusta el prefijo. Si el dominio es distinto al del respaldo,
+   corrige las URL. Las credenciales del `wp-config.php` del VPS no se tocan.
+5. **Cachés y Redis.** Vacía la caché de objetos, los transients, la caché de
+   Divi y las de WordOps. Prueba Redis con datos reales: escribe en un proceso
+   y lee en otro. Si un `object-cache.php` o `advanced-cache.php` del hosting
+   antiguo impide cargar WordPress, ofrece desactivarlo.
+6. **Validación y DNS.** Pide la portada a la IP del VPS sin depender del DNS
+   y comprueba a dónde apunta el dominio. Si no apunta al VPS, explica qué
+   cambiar en tu proveedor: registro A o nameservers.
+
+**Revertir.** Si algo falla o pulsas Ctrl+C, ofrece devolver el VPS al
+WordPress limpio; si se cierra el terminal, lo revierte solo. Al terminar bien
+quedan en el VPS `wie-backups/<fecha>/` y `wp-content-initial`, y pregunta si
+quieres borrarlos ya.
+
+Con `--json` solo comprueba y devuelve el plan: nunca cambia nada.
+
 ## Colores y códigos de salida
 
 Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
@@ -124,13 +181,16 @@ Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
 | Error | `#F16B6B` |
 
 Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
-(sin selección, sin resultados, cancelado antes de descargar).
+(sin selección, sin resultados, cancelado antes de descargar o de importar),
+`130` importación cancelada con Ctrl+C.
 
 ## Principios
 
-- **Solo lectura** salvo comandos con `--apply` (cuando existan). Nunca se
-  escribe en el sitio origen.
-- Nada se borra: «limpiar» consiste en no copiar algo al sitio reconstruido.
+- **Solo lectura** por defecto. `wie importar` es el único comando que escribe,
+  solo en el VPS de destino y tras tu confirmación. Nunca se escribe en el
+  sitio origen.
+- Nada se borra sin respaldo: `wie importar` guarda antes el estado inicial
+  del VPS. «Limpiar» consiste en no copiar algo al sitio reconstruido.
 - **Sin secretos en la salida**: nunca se leen ni se muestran credenciales
   de `wp-config.php`, dumps SQL ni claves privadas. Cada hallazgo llevará
   recurso, tipo, evidencia, confianza, riesgo y recomendación.
@@ -145,7 +205,8 @@ Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
 pytest            # tests con fixtures; SSH/scp/tar se simulan, nunca red real
 ```
 
-Estructura: el código vive en [wie/cli.py](wie/cli.py). Los paquetes
+Estructura: el código vive en [wie/cli.py](wie/cli.py) y
+[wie/importar.py](wie/importar.py). Los paquetes
 `wie/inspectors`, `wie/site`, `wie/report`, `wie/rebuild`, `wie/compare` y
 `wie/knowledge` son la estructura prevista por el briefing (§6) y están
 todavía vacíos; cada inspector será independiente y tendrá sus tests.
