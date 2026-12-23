@@ -18,8 +18,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - name: Instalar
         run: |
           uv venv --python ${{ matrix.python }}
@@ -50,9 +52,10 @@ jobs:
     name: Linux de punta a punta (salva, exportar, importar)
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: tests
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - name: Probar contra este mismo Linux por SSH
         run: bash tests/e2e/linux.sh
