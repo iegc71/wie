@@ -30,26 +30,116 @@ un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
 
 ## Instalación
 
-Requisitos: Python 3.11+ y [uv](https://docs.astral.sh/uv/). Para
-`wie exportar` hacen falta además OpenSSH (`ssh`/`scp`) en el Mac con el que
-ejecutes; en el servidor, WP-CLI es opcional (hay vía nativa con `mysqldump`).
-`wie importar` usa además `curl` y `dig` en el Mac, y WP-CLI es obligatorio en
-el VPS.
+`wie` se instala en tu computadora. En los servidores no hay que instalar
+`wie` a mano: `wie salva programar` copia allí lo que necesita.
 
-En el entorno de desarrollo del proyecto:
+| Sistema | Estado |
+|---|---|
+| macOS | Usado y probado. |
+| Linux | Debería funcionar; todavía sin probar. |
+| Windows con WSL2 | Debería funcionar como Linux; todavía sin probar. |
+| Windows sin WSL | No sirve para trabajar con servidores: su OpenSSH no admite `ControlMaster`, que `wie` usa en cada conexión. |
+
+Hace falta Git, [uv](https://docs.astral.sh/uv/) y OpenSSH. `wie importar`
+usa además `curl` y `dig`. Python 3.11+ es obligatorio; si no lo tienes, uv lo
+descarga.
+
+El repositorio es privado: para clonarlo necesitas una cuenta de GitHub con
+acceso (`gh auth login`, o la URL SSH si tienes tu clave en GitHub).
+
+### macOS
+
+Con [Homebrew](https://brew.sh/). `ssh`, `curl` y `dig` ya vienen con el sistema.
+
+```bash
+brew install git uv
+git clone https://github.com/iegc71/wie.git
+cd wie
+uv tool install --python 3.12 -e .
+wie --version
+```
+
+### Linux
+
+Primero los paquetes del sistema, según tu distribución:
+
+```bash
+# Ubuntu y Debian
+sudo apt update && sudo apt install -y git curl openssh-client dnsutils
+
+# Fedora, RHEL, AlmaLinux y Rocky
+sudo dnf install -y git curl openssh-clients bind-utils
+
+# Arch
+sudo pacman -S --needed git curl openssh bind
+```
+
+Después, uv y `wie`:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"
+git clone https://github.com/iegc71/wie.git
+cd wie
+uv tool install --python 3.12 -e .
+wie --version
+```
+
+### Windows (con WSL2)
+
+1. En PowerShell como administrador, instala Ubuntu y reinicia si lo pide:
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+2. Abre «Ubuntu» desde el menú Inicio y sigue los pasos de Linux (Ubuntu).
+3. Copia tu clave SSH dentro de WSL; en la carpeta de Windows, SSH la rechaza
+   por los permisos:
+
+   ```bash
+   mkdir -p ~/.ssh && chmod 700 ~/.ssh
+   cp /mnt/c/Users/TU_USUARIO/.ssh/mi-clave ~/.ssh/
+   chmod 600 ~/.ssh/mi-clave
+   ```
+
+Para que los zip de `wie exportar` queden en Windows, cuando pregunte dónde
+guardar escribe `/mnt/c/Users/TU_USUARIO/Downloads`.
+
+### Diferencias fuera de macOS
+
+`wie salva` guarda una copia de la clave de cifrado en el Llavero de macOS. En
+Linux y WSL no hay Llavero: el comando te avisa, y debes copiar tú la clave del
+servidor (`sudo cat /etc/wie/salvas.key`) a un gestor de contraseñas. Sin ella
+las salvas no se abren.
+
+### Actualizar, desinstalar y problemas
+
+```bash
+cd wie && git pull               # actualizar
+uv tool install --python 3.12 --force -e .   # si cambiaron las dependencias
+uv tool uninstall wie            # desinstalar
+```
+
+- **`wie: command not found`:** ejecuta `uv tool update-shell` y abre otra
+  terminal.
+- **Autocompletado:** `wie --install-completion`.
+
+### En los servidores
+
+| Comando | Qué necesita el servidor |
+|---|---|
+| `wie exportar` | Acceso SSH. WP-CLI es opcional (hay vía nativa con `mysqldump`). |
+| `wie importar` | Acceso SSH, WordPress limpio, WP-CLI, `tar` y `gzip`. |
+| `wie salva` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
+
+### Para desarrollar
 
 ```bash
 uv venv .venv
 source .venv/bin/activate
 uv pip install -e ".[dev]"
-wie --version
-```
-
-Instalación global como herramienta:
-
-```bash
-uv tool install -e .
-wie help
+pytest
 ```
 
 ## `wie como-migrar`
