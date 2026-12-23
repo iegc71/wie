@@ -1,0 +1,1892 @@
+[
+  {
+    "id": "E1-T1",
+    "title": "Pasar export, import y migration-guide a inglés",
+    "epic": "01-base",
+    "dependencies": [],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se ejecuta `wie --help` EL SISTEMA DEBE mostrar `export`, `import` y `migration-guide`, y no mostrar `exportar`, `importar` ni `como-migrar`.",
+      "CUANDO se ejecuta un comando con su nombre viejo EL SISTEMA DEBE comportarse igual que con el nuevo.",
+      "CUANDO se usa `--dominio` o `--destino` EL SISTEMA DEBE aceptarlas igual que `--domain` y `--dest`.",
+      "CUANDO se ejecutan los tests anteriores EL SISTEMA DEBE pasarlos sin cambiar los comandos que lanzan."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cli.py tests/test_importar.py",
+      "uv run --no-project pytest -q"
+    ],
+    "checkpoint": "step-01-comandos-en-ingles",
+    "files": [
+      "wie/cli.py",
+      "wie/importar.py",
+      "README.md",
+      "tests/test_cli.py",
+      "tests/test_importar.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T10",
+    "title": "Pasar salva a backup",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se ejecuta `wie --help` EL SISTEMA DEBE mostrar `backup` como comando y no `salva`.",
+      "CUANDO se ejecuta `wie backup --help` EL SISTEMA DEBE mostrar las ocho órdenes en inglés y ninguna en español.",
+      "CUANDO se ejecuta `wie salva programar` EL SISTEMA DEBE comportarse igual que `wie backup schedule`.",
+      "CUANDO se usa `--sitio` u `--hora` EL SISTEMA DEBE aceptarlas igual que `--site` y `--time`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_salva.py tests/test_cli.py",
+      "uv run --no-project pytest -q"
+    ],
+    "checkpoint": "step-02-backup-en-ingles",
+    "files": [
+      "wie/cli.py",
+      "wie/salva.py",
+      "README.md",
+      "tests/test_salva.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T2",
+    "title": "Extraer las piezas comunes de importar",
+    "epic": "01-base",
+    "dependencies": [],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se ejecutan los tests de antes EL SISTEMA DEBE pasarlos cambiando solo los nombres movidos.",
+      "CUANDO `modo` es `sudo` EL SISTEMA DEBE ejecutar `como_root` con `sudo -n sh -c`.",
+      "CUANDO se llama a `_localizar_sitio` con `exigir_escritura=False` sobre un sitio sin permiso de escritura EL SISTEMA DEBE devolver los datos sin error.",
+      "CUANDO se llama a `_reemplazar_url` con `ensayo=True` EL SISTEMA DEBE enviar solo órdenes con `--dry-run`.",
+      "CUANDO se ejecutan los tests de DNS sin red EL SISTEMA DEBE pasarlos."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_importar.py tests/test_domain.py",
+      "uv run --no-project pytest -q"
+    ],
+    "checkpoint": "step-03-extraer-piezas",
+    "files": [
+      "wie/importar.py",
+      "wie/domain.py",
+      "tests/falsos.py",
+      "tests/test_importar.py",
+      "tests/test_domain.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T3",
+    "title": "Abrir un sitio con una sola función",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el sitio es multisitio y `escribe=True` EL SISTEMA DEBE salir con código 1 sin ejecutar nada más.",
+      "CUANDO hay un `WieError` y `as_json` EL SISTEMA DEBE imprimir un JSON con `command` y `error`, y salir con código 1.",
+      "CUANDO la salida de WP-CLI trae avisos antes de `WIE_JSON` EL SISTEMA DEBE devolver el JSON correcto desde `Sitio.php`.",
+      "CUANDO falla el bloque `with` EL SISTEMA DEBE cerrar la conexión SSH."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_session.py"
+    ],
+    "checkpoint": "step-04-abrir-sitio",
+    "files": [
+      "wie/session.py",
+      "tests/falsos.py",
+      "tests/test_session.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T4",
+    "title": "Recordar sitios y apuntar cambios",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T3"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO el primer argumento es un dominio guardado EL SISTEMA DEBE usar su servidor, clave y puerto.",
+      "CUANDO se escribe `-i` o `-p` EL SISTEMA DEBE preferirlos a lo guardado.",
+      "CUANDO `sites.json` está dañado EL SISTEMA DEBE avisar y seguir, sin borrarlo.",
+      "CUANDO se crea `sites.json` en macOS o Linux EL SISTEMA DEBE dejarlo con permisos 600."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_sites.py tests/test_session.py"
+    ],
+    "checkpoint": "step-05-recordar-sitios",
+    "files": [
+      "wie/session.py",
+      "wie/sites.py",
+      "wie/cli.py",
+      "tests/test_sites.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T5",
+    "title": "Modelo de hallazgo",
+    "epic": "01-base",
+    "dependencies": [],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO hay un hallazgo de riesgo alto o medio EL SISTEMA DEBE devolver 2 en `codigo`; en otro caso, 0.",
+      "CUANDO `riesgo` o `confianza` no son valores válidos EL SISTEMA DEBE lanzar `ValueError`.",
+      "CUANDO la evidencia lleva secuencias de escape del terminal EL SISTEMA DEBE mostrarla sin ellas."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_finding.py"
+    ],
+    "checkpoint": "step-06-hallazgo",
+    "files": [
+      "wie/finding.py",
+      "tests/test_finding.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T6",
+    "title": "Guardar y restaurar una copia",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO no hay 1,5 veces el espacio que pide un elemento EL SISTEMA DEBE lanzar `WieError` sin escribir ese elemento.",
+      "CUANDO el volcado no termina en `Dump completed` EL SISTEMA DEBE lanzar `WieError`.",
+      "CUANDO se restaura EL SISTEMA DEBE recorrer los elementos del último al primero y marcar `deshecha`.",
+      "CUANDO se restaura una carpeta EL SISTEMA DEBE apartar la actual en `sustituido/`, sin borrarla.",
+      "CUANDO se restauran tablas y falla el volcado de las actuales EL SISTEMA DEBE no importar nada.",
+      "CUANDO se llama a `tablas(None)` EL SISTEMA DEBE pasar en `--tables` solo las que tienen el prefijo del sitio."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_undo.py"
+    ],
+    "checkpoint": "step-07-copia",
+    "files": [
+      "wie/undo.py",
+      "tests/test_undo.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T7",
+    "title": "Foto de la web antes y después",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se da cada caso de la tabla de `comparar` EL SISTEMA DEBE devolver su frase.",
+      "CUANDO una página ya fallaba antes EL SISTEMA DEBE no contarla.",
+      "CUANDO el servidor no tiene `curl` EL SISTEMA DEBE comparar solo `carga`.",
+      "CUANDO una URL ya lleva `?` EL SISTEMA DEBE añadir el parámetro con `&`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_snapshot.py tests/test_importar.py"
+    ],
+    "checkpoint": "step-08-foto",
+    "files": [
+      "wie/snapshot.py",
+      "wie/importar.py",
+      "tests/test_snapshot.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T8",
+    "title": "Comando wie undo",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T4",
+      "E1-T6",
+      "E1-T7"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la copia guarda tablas EL SISTEMA DEBE avisar de lo que se perderá, con la fecha, antes de preguntar.",
+      "CUANDO se responde `n` o se usa `--json` EL SISTEMA DEBE no ejecutar ninguna orden que escriba.",
+      "CUANDO no hay copias con manifiesto EL SISTEMA DEBE decirlo y salir con código 2."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_undo.py"
+    ],
+    "checkpoint": "step-09-comando-undo",
+    "files": [
+      "wie/undo.py",
+      "wie/cli.py",
+      "tests/test_undo.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E1-T9",
+    "title": "Probar la base contra un WordPress real en CI",
+    "epic": "01-base",
+    "dependencies": [
+      "E1-T10",
+      "E1-T8"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se ejecuta `wie migration-guide` EL SISTEMA DEBE no mencionar `--into` ni `--apply`.",
+      "CUANDO se lee el fichero de CI EL SISTEMA DEBE tener las dos versiones de WP-CLI en la matriz."
+    ],
+    "verify": [
+      "bash -n tests/e2e/linux.sh",
+      "grep -q \"2.12.0\" .github/workflows/tests.yml",
+      "grep -q \"3.0.1\" .github/workflows/tests.yml",
+      "uv run --no-project pytest -q"
+    ],
+    "checkpoint": "step-10-base-en-ci",
+    "files": [
+      "tests/e2e/linux.sh",
+      ".github/workflows/tests.yml",
+      "wie/cli.py",
+      "tests/test_cli.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E2-T1",
+    "title": "Detectar las capas de caché",
+    "epic": "02-cache",
+    "dependencies": [
+      "E1-T4"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO hay Redis sin prefijo EL SISTEMA DEBE decirlo en `status` como aviso.",
+      "CUANDO se ejecuta `status` EL SISTEMA DEBE no enviar ninguna orden de vaciado.",
+      "CUANDO WordPress no carga con plugins EL SISTEMA DEBE mostrar las demás capas igualmente."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cache.py"
+    ],
+    "checkpoint": "step-11-capas-de-cache",
+    "files": [
+      "wie/cache.py",
+      "wie/cli.py",
+      "tests/test_cache.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E2-T2",
+    "title": "Vaciar las cachés de WordPress",
+    "epic": "02-cache",
+    "dependencies": [
+      "E2-T1",
+      "E1-T7"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO `_vaciar_objetos` devuelve `sin_prefijo`, `ajena` o `fallo` EL SISTEMA DEBE ponerlo en `avisos` y seguir.",
+      "CUANDO no se pide `poner_prefijo` EL SISTEMA DEBE no cambiar `wp-config.php`.",
+      "CUANDO un plugin falla al purgar EL SISTEMA DEBE anotarlo y seguir.",
+      "CUANDO se responde `n` o se usa `--json` EL SISTEMA DEBE no vaciar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cache.py"
+    ],
+    "checkpoint": "step-12-vaciar-wordpress",
+    "files": [
+      "wie/cache.py",
+      "tests/test_cache.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E2-T3",
+    "title": "Vaciar las páginas de nginx y Redis de un dominio",
+    "epic": "02-cache",
+    "dependencies": [
+      "E2-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la carpeta tiene páginas de `ejemplo.com`, `www.ejemplo.com`, `ejemplo.com.mx` y `otro-ejemplo.com` EL SISTEMA DEBE borrar solo las dos primeras (test que ejecuta el script con `sh` sobre una carpeta temporal; se omite en Windows).",
+      "CUANDO no hay root EL SISTEMA DEBE vaciar el resto y mostrar el comando para nginx.",
+      "CUANDO no se usa `--whole-server` EL SISTEMA DEBE no ejecutar nunca `wo clean`.",
+      "CUANDO el vhost no incluye `common/redis-php` EL SISTEMA DEBE no llamar a `redis-cli`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cache.py"
+    ],
+    "checkpoint": "step-13-vaciar-nginx",
+    "files": [
+      "wie/cache.py",
+      "tests/test_cache.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E2-T4",
+    "title": "Dejar de vaciar todo el servidor al importar y restaurar",
+    "epic": "02-cache",
+    "dependencies": [
+      "E2-T3",
+      "E1-T8"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se busca `wo clean` en `wie/importar.py` y `wie/servidor/wie_salva.py` EL SISTEMA DEBE no encontrar ninguna llamada.",
+      "CUANDO `vaciar_caches` corre con páginas de dos dominios EL SISTEMA DEBE borrar solo las del suyo.",
+      "CUANDO se importa un sitio EL SISTEMA DEBE seguir probando Redis como antes.",
+      "CUANDO `object-cache.php` es de Redis Object Cache y no hay prefijo EL SISTEMA DEBE no ejecutar `cache flush`, tampoco en `wie_salva.py`.",
+      "CUANDO el sitio guarda sus páginas en Redis EL SISTEMA DEBE borrar solo las claves de su dominio."
+    ],
+    "verify": [
+      "status=0; grep -n '\"clean\"\\|wo clean' wie/importar.py wie/servidor/wie_salva.py || status=$?; test \"$status\" -eq 1",
+      "uv run --no-project pytest -q tests/test_importar.py tests/test_salva.py tests/test_undo.py"
+    ],
+    "checkpoint": "step-14-quitar-wo-clean",
+    "files": [
+      "wie/importar.py",
+      "wie/servidor/wie_salva.py",
+      "wie/undo.py",
+      "tests/test_importar.py",
+      "tests/test_salva.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E2-T5",
+    "title": "Activar y quitar Redis",
+    "epic": "02-cache",
+    "dependencies": [
+      "E2-T2",
+      "E1-T6"
+    ],
+    "priority": "p2",
+    "acceptance": [
+      "CUANDO la prueba real no es «persistente» EL SISTEMA DEBE desactivar Redis, restaurar `wp-config.php` y salir con código 1.",
+      "CUANDO hay un `object-cache.php` de otro plugin EL SISTEMA DEBE parar sin cambiar nada.",
+      "CUANDO no hay Redis en el servidor EL SISTEMA DEBE decir cómo instalarlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cache.py",
+      "grep -q \"wie cache\" README.md"
+    ],
+    "checkpoint": "step-15-redis",
+    "files": [
+      "wie/cache.py",
+      "README.md",
+      "tests/test_cache.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T1",
+    "title": "Esqueleto de check con el inspector web",
+    "epic": "03-check",
+    "dependencies": [
+      "E1-T4",
+      "E1-T5",
+      "E1-T7"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO un inspector lanza un error EL SISTEMA DEBE seguir con los demás y añadir un hallazgo `info`.",
+      "CUANDO se usa `--only` con un nombre que no existe EL SISTEMA DEBE decir los válidos y salir con código 1.",
+      "CUANDO hay un hallazgo alto EL SISTEMA DEBE salir con código 2, también con `--json`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_check.py"
+    ],
+    "checkpoint": "step-16-check-esqueleto",
+    "files": [
+      "wie/check.py",
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/web.py",
+      "wie/cli.py",
+      "tests/test_check.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T2",
+    "title": "Inspector del servidor",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se da cada fila de la tabla EL SISTEMA DEBE devolver ese riesgo.",
+      "CUANDO un servicio no está instalado EL SISTEMA DEBE no mencionarlo.",
+      "CUANDO no hay root EL SISTEMA DEBE dar los datos disponibles y un `info` que lo explique."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_server.py"
+    ],
+    "checkpoint": "step-17-check-servidor",
+    "files": [
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/server.py",
+      "tests/test_inspector_server.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T3",
+    "title": "Inspector de PHP",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el vhost incluye `common/wpfc-php84.conf` o `php8.4-fpm.sock` EL SISTEMA DEBE dar `8.4`.",
+      "CUANDO hoy es 2026-12-23 y la versión es 8.2 EL SISTEMA DEBE dar riesgo medio; el 2027-01-01, alto.",
+      "CUANDO endoflife.date no responde EL SISTEMA DEBE usar la tabla."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_php.py"
+    ],
+    "checkpoint": "step-18-check-php",
+    "files": [
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/php.py",
+      "tests/test_inspector_php.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T4",
+    "title": "Inspector de WordPress",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO `verify-checksums` imprime una frase en vez de JSON EL SISTEMA DEBE entender que no hay fallos.",
+      "CUANDO en uploads solo hay un `index.php` de 30 bytes EL SISTEMA DEBE no avisar.",
+      "CUANDO `blog_public` es 0 EL SISTEMA DEBE dar riesgo alto."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_wordpress.py"
+    ],
+    "checkpoint": "step-19-check-wordpress",
+    "files": [
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/wordpress.py",
+      "tests/test_inspector_wordpress.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T5",
+    "title": "Vulnerabilidades",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T4"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la versión es 5.3.1 y el máximo es `lt 5.3.2` EL SISTEMA DEBE marcarla; con 5.3.2, no.",
+      "CUANDO la API falla EL SISTEMA DEBE dar «desconocido», no «sin fallos».",
+      "CUANDO hay una respuesta guardada de hace menos de 24 horas EL SISTEMA DEBE no volver a pedirla.",
+      "CUANDO se hace la petición EL SISTEMA DEBE no incluir ni el sitio ni la versión."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_vulnerabilities.py"
+    ],
+    "checkpoint": "step-20-check-vulnerabilidades",
+    "files": [
+      "wie/vulnerabilities.py",
+      "wie/inspectors/wordpress.py",
+      "tests/test_vulnerabilities.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T6",
+    "title": "Inspectores de base de datos y cron",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO cargan solos más de 800.000 bytes EL SISTEMA DEBE dar riesgo medio.",
+      "CUANDO un evento lleva 61 minutos de retraso EL SISTEMA DEBE avisar; con 59, no.",
+      "CUANDO no existe la tabla de Action Scheduler EL SISTEMA DEBE no fallar."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_db_cron.py"
+    ],
+    "checkpoint": "step-21-check-bd-cron",
+    "files": [
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/database.py",
+      "wie/inspectors/cron.py",
+      "tests/test_inspector_db_cron.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T7",
+    "title": "Inspector de errores",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO el mismo fallo aparece 40 veces EL SISTEMA DEBE dar una sola línea con «40 veces».",
+      "CUANDO la línea lleva una IP, un correo o una URL EL SISTEMA DEBE no mostrarlos ni incluirlos en el JSON.",
+      "CUANDO el fallo está en un plugin EL SISTEMA DEBE decir su carpeta."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_errors.py"
+    ],
+    "checkpoint": "step-22-check-errores",
+    "files": [
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/errors.py",
+      "tests/test_inspector_errors.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T8",
+    "title": "Inspector de SSL, dominio y correo",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1",
+      "E1-T2"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO la extensión no tiene RDAP EL SISTEMA DEBE dar «desconocido» sin fallar.",
+      "CUANDO el dominio caduca en 29 días EL SISTEMA DEBE dar riesgo alto.",
+      "CUANDO hay MX y no hay SPF EL SISTEMA DEBE dar riesgo medio; si la consulta falló, «desconocido»."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_ssl.py"
+    ],
+    "checkpoint": "step-23-check-ssl",
+    "files": [
+      "wie/domain.py",
+      "wie/certificate.py",
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/ssl_dns.py",
+      "tests/test_inspector_ssl.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T9",
+    "title": "Inspector de salvas",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T1"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO la última salva tiene 49 horas EL SISTEMA DEBE dar riesgo alto; con 47, no.",
+      "CUANDO no hay salvas de `wie` pero sí un plugin de copias activo EL SISTEMA DEBE dar riesgo bajo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_inspector_backups.py"
+    ],
+    "checkpoint": "step-24-check-salvas",
+    "files": [
+      "wie/inspectors/__init__.py",
+      "wie/inspectors/backups.py",
+      "tests/test_inspector_backups.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E3-T10",
+    "title": "Todos los sitios y documentación",
+    "epic": "03-check",
+    "dependencies": [
+      "E3-T2",
+      "E3-T3",
+      "E3-T5",
+      "E3-T6",
+      "E3-T7",
+      "E3-T8",
+      "E3-T9"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO hay tres sitios y uno falla EL SISTEMA DEBE mostrar los tres y salir con código 2.",
+      "CUANDO se usa `--all --json` EL SISTEMA DEBE dar `{\"command\": \"check\", \"sitios\": [...]}`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_check.py",
+      "grep -q \"wie check\" README.md"
+    ],
+    "checkpoint": "step-25-check-todos",
+    "files": [
+      "wie/check.py",
+      "README.md",
+      "AGENTS.md",
+      "tests/test_check.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E4-T1",
+    "title": "Listar lo pendiente",
+    "epic": "04-update",
+    "dependencies": [
+      "E1-T4"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO WP-CLI da salida vacía EL SISTEMA DEBE decir «todo al día» y salir con código 0.",
+      "CUANDO un plugin exige un PHP mayor EL SISTEMA DEBE marcarlo con el motivo.",
+      "CUANDO se usa `--json` EL SISTEMA DEBE no ejecutar ninguna orden `update` sin `--dry-run`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_update.py"
+    ],
+    "checkpoint": "step-26-update-listar",
+    "files": [
+      "wie/update.py",
+      "wie/cli.py",
+      "tests/test_update.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E4-T2",
+    "title": "Actualizar uno con vuelta atrás",
+    "epic": "04-update",
+    "dependencies": [
+      "E4-T1",
+      "E1-T6",
+      "E1-T7"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la foto empeora EL SISTEMA DEBE reponer solo esa carpeta y dar estado `repuesto`.",
+      "CUANDO WP-CLI dice `Updated` pero la portada da 500 EL SISTEMA DEBE tratarlo como fallo.",
+      "CUANDO tras reponer sigue mal EL SISTEMA DEBE dar estado `grave`.",
+      "CUANDO WP-CLI es 3.x y hay `.git` en una carpeta superior EL SISTEMA DEBE usar `--include-vcs`; con 2.12.0, no.",
+      "CUANDO la salida está vacía y el código es 1 EL SISTEMA DEBE dar estado `repuesto`, no `hecho`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_update.py tests/test_undo.py"
+    ],
+    "checkpoint": "step-27-update-uno",
+    "files": [
+      "wie/update.py",
+      "wie/undo.py",
+      "tests/test_update.py",
+      "tests/test_undo.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E4-T3",
+    "title": "Recorrer todos los elegidos",
+    "epic": "04-update",
+    "dependencies": [
+      "E4-T2",
+      "E2-T2",
+      "E1-T8"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el segundo de tres falla EL SISTEMA DEBE reponerlo, actualizar el tercero y salir con código 2.",
+      "CUANDO uno queda `grave` EL SISTEMA DEBE parar y ofrecer `copia.restaurar()`.",
+      "CUANDO se responde `n` EL SISTEMA DEBE no crear copia ni cambiar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_update.py"
+    ],
+    "checkpoint": "step-28-update-todos",
+    "files": [
+      "wie/update.py",
+      "tests/test_update.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E4-T4",
+    "title": "WordPress y bases de datos de plugins",
+    "epic": "04-update",
+    "dependencies": [
+      "E4-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO WordPress y plugins están elegidos EL SISTEMA DEBE actualizar WordPress el último.",
+      "CUANDO WordPress rompe la web EL SISTEMA DEBE reinstalar la versión anterior con `--version` y `--force`.",
+      "CUANDO Elementor no se actualizó EL SISTEMA DEBE no ejecutar `elementor update db`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_update.py"
+    ],
+    "checkpoint": "step-29-update-core",
+    "files": [
+      "wie/update.py",
+      "tests/test_update.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E4-T5",
+    "title": "Opciones, prueba real y documentación",
+    "epic": "04-update",
+    "dependencies": [
+      "E4-T4",
+      "E1-T9"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO se usa `--version` sin exactamente un `--only` EL SISTEMA DEBE salir con código 1.",
+      "CUANDO se usa `--minor` EL SISTEMA DEBE dejar fuera 5.3 → 6.0 y aceptar 5.3 → 5.3.4.",
+      "CUANDO `--only` nombra algo que no está instalado EL SISTEMA DEBE decirlo y no cambiar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_update.py",
+      "bash -n tests/e2e/linux.sh",
+      "grep -q \"wie update\" README.md"
+    ],
+    "checkpoint": "step-30-update-opciones",
+    "files": [
+      "wie/update.py",
+      "tests/test_update.py",
+      "tests/e2e/linux.sh",
+      "README.md"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E5-T1",
+    "title": "Revisar la base de datos",
+    "epic": "05-db",
+    "dependencies": [
+      "E1-T4",
+      "E1-T5"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el script devuelve cantidades EL SISTEMA DEBE dar un hallazgo por categoría con más de 0, con orden `wie db clean`.",
+      "CUANDO falta una clave primaria EL SISTEMA DEBE dar riesgo alto y orden `wie db repair`.",
+      "CUANDO se muestran opciones grandes EL SISTEMA DEBE dar solo nombre y tamaño.",
+      "CUANDO hay tablas `wf…` y no existe la carpeta `wordfence` EL SISTEMA DEBE dar un hallazgo «posible resto» de riesgo `info`.",
+      "CUANDO el script devuelve una tabla dañada EL SISTEMA DEBE dar riesgo alto y no fallar porque falten las demás claves."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_db.py"
+    ],
+    "checkpoint": "step-31-db-revisar",
+    "files": [
+      "wie/db.py",
+      "wie/cli.py",
+      "tests/test_db.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E5-T2",
+    "title": "Limpiar con copia",
+    "epic": "05-db",
+    "dependencies": [
+      "E5-T1",
+      "E1-T8",
+      "E2-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se eligen `postmeta` y `spam` EL SISTEMA DEBE copiar `postmeta`, `comments`, `commentmeta` y `posts` antes de borrar.",
+      "CUANDO la copia falla EL SISTEMA DEBE no borrar nada.",
+      "CUANDO se abre la lista EL SISTEMA DEBE dejar papelera y spam sin marcar.",
+      "CUANDO se responde `n` o se usa `--json` EL SISTEMA DEBE no enviar el script de limpiar."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_db.py"
+    ],
+    "checkpoint": "step-32-db-limpiar",
+    "files": [
+      "wie/db.py",
+      "tests/test_db.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E5-T3",
+    "title": "Quitar la carga automática",
+    "epic": "05-db",
+    "dependencies": [
+      "E5-T1",
+      "E1-T8"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO entre las mayores hay opciones del núcleo EL SISTEMA DEBE no ofrecerlas.",
+      "CUANDO se deshace EL SISTEMA DEBE devolver a cada opción su valor exacto anterior, también `auto` y `auto-on`.",
+      "CUANDO se cambia una opción EL SISTEMA DEBE no borrarla ni modificar su contenido."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_db.py tests/test_undo.py"
+    ],
+    "checkpoint": "step-33-db-autoload",
+    "files": [
+      "wie/db.py",
+      "wie/undo.py",
+      "tests/test_db.py",
+      "tests/test_undo.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E5-T4",
+    "title": "Reparar tablas",
+    "epic": "05-db",
+    "dependencies": [
+      "E5-T1",
+      "E1-T8"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO una tabla tiene identificadores repetidos EL SISTEMA DEBE no enviar ninguna de sus entradas, tampoco la de MyISAM, y explicarlo.",
+      "CUANDO se repara una tabla sana EL SISTEMA DEBE copiarla antes.",
+      "CUANDO hay una tabla dañada EL SISTEMA DEBE avisar de que no tiene copia y no repararla sin un `s`.",
+      "CUANDO falta una tabla o una columna EL SISTEMA DEBE informar y no enviarla al script.",
+      "CUANDO no hay nada que reparar EL SISTEMA DEBE decirlo y salir con código 0."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_db.py"
+    ],
+    "checkpoint": "step-34-db-reparar",
+    "files": [
+      "wie/db.py",
+      "tests/test_db.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E5-T5",
+    "title": "Reemplazar textos y URL",
+    "epic": "05-db",
+    "dependencies": [
+      "E1-T8",
+      "E2-T2"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO el ensayo da 0 EL SISTEMA DEBE decirlo y no crear copia.",
+      "CUANDO se responde `n` EL SISTEMA DEBE no haber enviado ninguna orden sin `--dry-run`.",
+      "CUANDO otro WordPress comparte el comienzo del prefijo EL SISTEMA DEBE parar sin cambiar nada.",
+      "CUANDO el texto lleva `/` EL SISTEMA DEBE cambiar también su forma con `\\/`.",
+      "CUANDO `--from` tiene 3 caracteres EL SISTEMA DEBE salir con código 1.",
+      "CUANDO el texto lleva comillas o `$( )` EL SISTEMA DEBE enviarlo con `shlex.quote`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_db.py"
+    ],
+    "checkpoint": "step-35-db-reemplazar",
+    "files": [
+      "wie/db.py",
+      "tests/test_db.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E5-T6",
+    "title": "Probar con una base de datos real en CI",
+    "epic": "05-db",
+    "dependencies": [
+      "E5-T2",
+      "E5-T4",
+      "E5-T5",
+      "E1-T9"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se lee `linux.sh` EL SISTEMA DEBE tener un paso con `wie db clean`, otro con `wie undo` y otro con `wie db repair`.",
+      "CUANDO alguna comprobación falla EL SISTEMA DEBE detener el script (`set -e` ya está activo)."
+    ],
+    "verify": [
+      "bash -n tests/e2e/linux.sh",
+      "grep -q \"wie db clean\" tests/e2e/linux.sh",
+      "grep -q \"wie db repair\" tests/e2e/linux.sh",
+      "grep -q \"wie db\" README.md"
+    ],
+    "checkpoint": "step-36-db-en-ci",
+    "files": [
+      "tests/e2e/linux.sh",
+      "README.md"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T1",
+    "title": "Diagnóstico y wie ssl status",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E1-T4",
+      "E1-T5"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el DNS apunta al servidor viejo, a Cloudflare con proxy o al VPS EL SISTEMA DEBE distinguir los tres casos.",
+      "CUANDO la consulta da SERVFAIL EL SISTEMA DEBE devolver `None`; con NXDOMAIN, una lista vacía.",
+      "CUANDO el dominio es un subdominio EL SISTEMA DEBE no comprobar `www`.",
+      "CUANDO el MX apunta al propio dominio EL SISTEMA DEBE avisar de que el correo dejaría de llegar."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_domain.py tests/test_certificate.py"
+    ],
+    "checkpoint": "step-37-ssl-estado",
+    "files": [
+      "wie/domain.py",
+      "wie/certificate.py",
+      "wie/cli.py",
+      "tests/test_domain.py",
+      "tests/test_certificate.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T2",
+    "title": "Cliente de Cloudflare y cálculo de cambios",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se da cada fila de la tabla de `calcular_cambios` EL SISTEMA DEBE devolver ese lote.",
+      "CUANDO falla una petición EL SISTEMA DEBE no incluir el token en la excepción, el `repr` ni la salida.",
+      "CUANDO todo está ya igual EL SISTEMA DEBE no llamar a la API de cambios.",
+      "CUANDO hay más de 100 registros EL SISTEMA DEBE leer todas las páginas."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cloudflare.py"
+    ],
+    "checkpoint": "step-38-ssl-cloudflare",
+    "files": [
+      "wie/cloudflare.py",
+      "tests/test_cloudflare.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T3",
+    "title": "Ensayo, emisión y WordPress en https",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T2",
+      "E2-T2",
+      "E1-T8"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO falla el ensayo EL SISTEMA DEBE no ejecutar la orden real.",
+      "CUANDO el ensayo va bien EL SISTEMA DEBE ejecutar la orden real exactamente una vez.",
+      "CUANDO ya hay un certificado válido EL SISTEMA DEBE no pedir otro.",
+      "CUANDO Let's Encrypt rechaza por límite EL SISTEMA DEBE mostrar la fecha y no reintentar.",
+      "CUANDO el sitio usa `www` EL SISTEMA DEBE conservarlo en `home` y `siteurl`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_certificate.py"
+    ],
+    "checkpoint": "step-39-ssl-emitir",
+    "files": [
+      "wie/certificate.py",
+      "tests/test_certificate.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T4",
+    "title": "Mover el dominio con vuelta atrás",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la comprobación pública falla EL SISTEMA DEBE ofrecer restaurar los registros y el modo SSL anteriores.",
+      "CUANDO otro subdominio con nube naranja no tiene https válido EL SISTEMA DEBE preguntar antes de poner strict.",
+      "CUANDO el modo es `flexible` y se responde `n` EL SISTEMA DEBE dejar `@` y `www` en gris.",
+      "CUANDO se usa `--json` EL SISTEMA DEBE no preguntar ni cambiar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_certificate.py tests/test_cloudflare.py"
+    ],
+    "checkpoint": "step-40-ssl-mover",
+    "files": [
+      "wie/certificate.py",
+      "tests/test_certificate.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T5",
+    "title": "Pasar a Cloudflare y camino de reserva",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T4"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO el dominio tiene DNSSEC activo EL SISTEMA DEBE no pedir el cambio de nameservers.",
+      "CUANDO faltan registros de correo en la zona nueva EL SISTEMA DEBE listarlos antes de seguir.",
+      "CUANDO hay comodín EL SISTEMA DEBE ignorar las respuestas iguales a él."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_certificate.py tests/test_domain.py"
+    ],
+    "checkpoint": "step-41-ssl-nameservers",
+    "files": [
+      "wie/certificate.py",
+      "wie/domain.py",
+      "tests/test_certificate.py",
+      "tests/test_domain.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T6",
+    "title": "Reparar un certificado",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T3"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO nginx sirve un certificado más viejo que el del disco EL SISTEMA DEBE recargar nginx sin pedir otro.",
+      "CUANDO `nginx -t` falla EL SISTEMA DEBE no recargar.",
+      "CUANDO está caducado y el ensayo falla EL SISTEMA DEBE no renovar.",
+      "CUANDO hay error 526 EL SISTEMA DEBE no cambiar el modo SSL de Cloudflare."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_certificate.py"
+    ],
+    "checkpoint": "step-42-ssl-reparar",
+    "files": [
+      "wie/certificate.py",
+      "tests/test_certificate.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T7",
+    "title": "Ofrecer el SSL al importar",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T4"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO el SSL falla EL SISTEMA DEBE conservar la importación y decir cómo seguir.",
+      "CUANDO se responde `n` EL SISTEMA DEBE imprimir el comando `wie ssl enable`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_importar.py",
+      "bash -n tests/e2e/linux.sh"
+    ],
+    "checkpoint": "step-43-ssl-en-importar",
+    "files": [
+      "wie/importar.py",
+      "tests/test_importar.py",
+      "tests/e2e/linux.sh"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E6-T8",
+    "title": "Documentar SSL",
+    "epic": "06-ssl",
+    "dependencies": [
+      "E6-T5",
+      "E6-T6",
+      "E6-T7"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO se busca `wie ssl enable` en el README EL SISTEMA DEBE encontrarlo junto a cómo revocar el token."
+    ],
+    "verify": [
+      "grep -q \"wie ssl enable\" README.md",
+      "grep -qi \"revoc\" README.md"
+    ],
+    "checkpoint": "step-44-ssl-documentar",
+    "files": [
+      "README.md",
+      "BRIEFING.md",
+      "docs/caso-01.md"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E7-T1",
+    "title": "Estado de PHP",
+    "epic": "07-php",
+    "dependencies": [
+      "E3-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO hay varias versiones instaladas EL SISTEMA DEBE listarlas y señalar la del sitio.",
+      "CUANDO el sitio usa una versión sin soporte EL SISTEMA DEBE proponer `wie php switch` con la mayor instalada que tenga soporte."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_php.py"
+    ],
+    "checkpoint": "step-45-php-estado",
+    "files": [
+      "wie/php.py",
+      "wie/cli.py",
+      "tests/test_php.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E7-T2",
+    "title": "Ensayo con la versión nueva",
+    "epic": "07-php",
+    "dependencies": [
+      "E7-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el ensayo no imprime `WIE_CARGA_OK` EL SISTEMA DEBE salir con código 1 sin ejecutar ningún cambio.",
+      "CUANDO falta una extensión EL SISTEMA DEBE nombrarla.",
+      "CUANDO `--to` vale `8.4; rm` EL SISTEMA DEBE rechazarlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_php.py"
+    ],
+    "checkpoint": "step-46-php-ensayo",
+    "files": [
+      "wie/php.py",
+      "tests/test_php.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E7-T3",
+    "title": "Cambiar de versión en WordOps",
+    "epic": "07-php",
+    "dependencies": [
+      "E7-T2",
+      "E1-T8",
+      "E2-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la foto empeora EL SISTEMA DEBE ofrecer volver y, con `s`, ejecutar `wo site update` con la versión anterior.",
+      "CUANDO `--to` es 8.6 en WordOps EL SISTEMA DEBE decir que WordOps no la admite.",
+      "CUANDO se usa `--json` EL SISTEMA DEBE dar el ensayo y no cambiar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_php.py"
+    ],
+    "checkpoint": "step-47-php-wordops",
+    "files": [
+      "wie/php.py",
+      "tests/test_php.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E7-T4",
+    "title": "Cambiar de versión sin WordOps",
+    "epic": "07-php",
+    "dependencies": [
+      "E7-T3"
+    ],
+    "priority": "p2",
+    "acceptance": [
+      "CUANDO `nginx -t` falla EL SISTEMA DEBE restaurar el vhost y salir con código 1.",
+      "CUANDO el vhost no usa un socket reconocible EL SISTEMA DEBE no editarlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_php.py"
+    ],
+    "checkpoint": "step-48-php-debian",
+    "files": [
+      "wie/php.py",
+      "tests/test_php.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E7-T5",
+    "title": "Límites y documentación",
+    "epic": "07-php",
+    "dependencies": [
+      "E7-T1",
+      "E1-T8"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO `.user.ini` ya tiene otras líneas EL SISTEMA DEBE conservarlas.",
+      "CUANDO se repite el comando EL SISTEMA DEBE sustituir su bloque, no añadir otro.",
+      "CUANDO `.user.ini` se ve desde fuera EL SISTEMA DEBE deshacer y avisar."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_php.py",
+      "grep -q \"wie php\" README.md"
+    ],
+    "checkpoint": "step-49-php-limites",
+    "files": [
+      "wie/php.py",
+      "README.md",
+      "tests/test_php.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E8-T1",
+    "title": "Diagnóstico desde fuera y del servidor",
+    "epic": "08-rescue",
+    "dependencies": [
+      "E3-T2",
+      "E1-T4"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el disco está lleno y MariaDB parada EL SISTEMA DEBE señalar el disco como causa.",
+      "CUANDO `nginx -t` falla EL SISTEMA DEBE no proponer reiniciarlo.",
+      "CUANDO el dominio apunta a otro servidor EL SISTEMA DEBE decirlo y no tocar este."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_rescue.py"
+    ],
+    "checkpoint": "step-50-rescue-diagnostico",
+    "files": [
+      "wie/rescue.py",
+      "wie/cli.py",
+      "tests/test_rescue.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E8-T2",
+    "title": "Encontrar el plugin culpable",
+    "epic": "08-rescue",
+    "dependencies": [
+      "E8-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el error nombra un plugin y la pila nombra otro EL SISTEMA DEBE señalar el primero.",
+      "CUANDO no hay ruta y hay 16 plugins EL SISTEMA DEBE encontrarlo con 6 pruebas o menos.",
+      "CUANDO busca EL SISTEMA DEBE no ejecutar `deactivate` ni renombrar nada.",
+      "CUANDO el error está en un `mu-plugin` EL SISTEMA DEBE reconocerlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_rescue.py"
+    ],
+    "checkpoint": "step-51-rescue-culpable",
+    "files": [
+      "wie/rescue.py",
+      "tests/test_rescue.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E8-T3",
+    "title": "Aplicar un arreglo y volver a mirar",
+    "epic": "08-rescue",
+    "dependencies": [
+      "E8-T2",
+      "E1-T8",
+      "E2-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el arreglo no mejora la web EL SISTEMA DEBE deshacerlo antes de probar otro.",
+      "CUANDO hay dos plugins rotos EL SISTEMA DEBE arreglarlos en dos vueltas, con una pregunta cada una.",
+      "CUANDO se responde `n` EL SISTEMA DEBE salir con código 2 sin cambios."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_rescue.py"
+    ],
+    "checkpoint": "step-52-rescue-arreglar",
+    "files": [
+      "wie/rescue.py",
+      "tests/test_rescue.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E8-T4",
+    "title": "Disco lleno",
+    "epic": "08-rescue",
+    "dependencies": [
+      "E8-T1"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO se lista el espacio EL SISTEMA DEBE no ofrecer borrar copias.",
+      "CUANDO se propone una limpieza EL SISTEMA DEBE decir que no se puede deshacer y preguntar por cada una."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_rescue.py"
+    ],
+    "checkpoint": "step-53-rescue-disco",
+    "files": [
+      "wie/rescue.py",
+      "tests/test_rescue.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E8-T5",
+    "title": "Prueba real y documentación",
+    "epic": "08-rescue",
+    "dependencies": [
+      "E8-T3",
+      "E1-T9"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO se lee `linux.sh` EL SISTEMA DEBE tener ese paso.",
+      "CUANDO se busca `wie rescue` en el README EL SISTEMA DEBE encontrarlo."
+    ],
+    "verify": [
+      "bash -n tests/e2e/linux.sh",
+      "grep -q \"wie rescue\" tests/e2e/linux.sh",
+      "grep -q \"wie rescue\" README.md"
+    ],
+    "checkpoint": "step-54-rescue-en-ci",
+    "files": [
+      "tests/e2e/linux.sh",
+      "README.md"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E9-T1",
+    "title": "Verificar los ficheros",
+    "epic": "09-files",
+    "dependencies": [
+      "E1-T4",
+      "E1-T5"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO las sumas de plugins imprimen una frase en vez de JSON EL SISTEMA DEBE entender que no hay fallos.",
+      "CUANDO un plugin es de pago EL SISTEMA DEBE decir que no se pudo comprobar.",
+      "CUANDO encuentra un fichero sospechoso EL SISTEMA DEBE no incluir su contenido en la salida ni en el JSON."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_files.py"
+    ],
+    "checkpoint": "step-55-files-verificar",
+    "files": [
+      "wie/files.py",
+      "wie/cli.py",
+      "tests/test_files.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E9-T2",
+    "title": "Apartar ficheros",
+    "epic": "09-files",
+    "dependencies": [
+      "E9-T1",
+      "E1-T8"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la ruta contiene `..`, es absoluta o sale de la raíz por un enlace EL SISTEMA DEBE rechazarla.",
+      "CUANDO se pide `wp-config.php` o `wp-content` EL SISTEMA DEBE rechazarlo.",
+      "CUANDO se ejecuta `wie undo` EL SISTEMA DEBE devolver el fichero a su sitio."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_files.py tests/test_undo.py"
+    ],
+    "checkpoint": "step-56-files-cuarentena",
+    "files": [
+      "wie/files.py",
+      "wie/undo.py",
+      "tests/test_files.py",
+      "tests/test_undo.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E9-T3",
+    "title": "Reponer los ficheros oficiales",
+    "epic": "09-files",
+    "dependencies": [
+      "E9-T2",
+      "E2-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se reinstala EL SISTEMA DEBE usar la misma versión que había.",
+      "CUANDO hay ficheros sobrantes en `wp-includes` EL SISTEMA DEBE apartarlos.",
+      "CUANDO la foto empeora EL SISTEMA DEBE ofrecer restaurar."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_files.py"
+    ],
+    "checkpoint": "step-57-files-reponer",
+    "files": [
+      "wie/files.py",
+      "tests/test_files.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E9-T4",
+    "title": "Corregir permisos",
+    "epic": "09-files",
+    "dependencies": [
+      "E1-T8"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO todo está bien EL SISTEMA DEBE decirlo y no ejecutar ningún cambio.",
+      "CUANDO el dueño de la raíz es `root` EL SISTEMA DEBE parar y preguntar.",
+      "CUANDO se ejecuta EL SISTEMA DEBE usar `chown -h`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_files.py"
+    ],
+    "checkpoint": "step-58-files-permisos",
+    "files": [
+      "wie/files.py",
+      "tests/test_files.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E9-T5",
+    "title": "Pasos tras un hackeo",
+    "epic": "09-files",
+    "dependencies": [
+      "E9-T3"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO solo queda un administrador EL SISTEMA DEBE no ofrecer borrarlo.",
+      "CUANDO se responde `n` a un paso EL SISTEMA DEBE seguir con el siguiente.",
+      "CUANDO termina EL SISTEMA DEBE mostrar lo que queda por hacer a mano."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_files.py"
+    ],
+    "checkpoint": "step-59-files-tras-hackeo",
+    "files": [
+      "wie/files.py",
+      "tests/test_files.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E9-T6",
+    "title": "Imágenes que faltan y documentación",
+    "epic": "09-files",
+    "dependencies": [
+      "E1-T8"
+    ],
+    "priority": "p2",
+    "acceptance": [
+      "CUANDO faltan ficheros EL SISTEMA DEBE dar el total y como máximo 20 rutas.",
+      "CUANDO se ejecuta `media` EL SISTEMA DEBE no ofrecer borrar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_files.py",
+      "grep -q \"wie files\" README.md"
+    ],
+    "checkpoint": "step-60-files-medios",
+    "files": [
+      "wie/files.py",
+      "README.md",
+      "tests/test_files.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E10-T1",
+    "title": "Encontrar los sitios de Local",
+    "epic": "10-local",
+    "dependencies": [
+      "E1-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO no está Local o el sistema no es macOS EL SISTEMA DEBE explicarlo y salir con código 1.",
+      "CUANDO hay `php-8.1.29+0` y `php-8.1.29+2` EL SISTEMA DEBE elegir el `+2`.",
+      "CUANDO se usa `--json` EL SISTEMA DEBE no incluir la clave de la base de datos."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_local.py"
+    ],
+    "checkpoint": "step-61-local-listar",
+    "files": [
+      "wie/local.py",
+      "wie/cli.py",
+      "tests/test_local.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E10-T2",
+    "title": "Ejecutar órdenes en un sitio de Local",
+    "epic": "10-local",
+    "dependencies": [
+      "E10-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO la ruta tiene espacios EL SISTEMA DEBE ejecutar la orden sin romperse (test real con `sh`; se omite en Windows).",
+      "CUANDO el sitio está apagado EL SISTEMA DEBE pedir que se encienda, sin intentar conectar con la base de datos."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_local.py"
+    ],
+    "checkpoint": "step-62-local-ejecutar",
+    "files": [
+      "wie/local.py",
+      "tests/test_local.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E10-T3",
+    "title": "Montar un zip en Local",
+    "epic": "10-local",
+    "dependencies": [
+      "E10-T2"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el `home` local es `http://localhost:10004` EL SISTEMA DEBE cambiar a esa dirección todas las formas de la tabla.",
+      "CUANDO se llama a `_aplicar` sin `tras_subir` EL SISTEMA DEBE comportarse como antes.",
+      "CUANDO algo falla EL SISTEMA DEBE ofrecer volver al contenido anterior con `_revertir`."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_local.py tests/test_importar.py"
+    ],
+    "checkpoint": "step-63-local-montar",
+    "files": [
+      "wie/local.py",
+      "wie/importar.py",
+      "tests/test_local.py",
+      "tests/test_importar.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E10-T4",
+    "title": "Protecciones",
+    "epic": "10-local",
+    "dependencies": [
+      "E10-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO hay un plugin SMTP activo EL SISTEMA DEBE desactivarlo.",
+      "CUANDO falla una protección EL SISTEMA DEBE decir cuál en rojo y salir con código 1.",
+      "CUANDO no hay WooCommerce EL SISTEMA DEBE no fallar."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_local.py"
+    ],
+    "checkpoint": "step-64-local-proteger",
+    "files": [
+      "wie/local.py",
+      "tests/test_local.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E10-T5",
+    "title": "Todo seguido desde el servidor",
+    "epic": "10-local",
+    "dependencies": [
+      "E10-T4"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO termina o se cancela con Ctrl+C EL SISTEMA DEBE borrar el zip temporal.",
+      "CUANDO se lee del servidor EL SISTEMA DEBE no enviar ninguna orden que escriba en él.",
+      "CUANDO se usa `--from` EL SISTEMA DEBE no conectarse a ningún servidor."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_local.py",
+      "grep -q \"wie local\" README.md"
+    ],
+    "checkpoint": "step-65-local-pull",
+    "files": [
+      "wie/local.py",
+      "README.md",
+      "tests/test_local.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E11-T1",
+    "title": "Volcar una salva por SSH",
+    "epic": "11-backup",
+    "dependencies": [
+      "E1-T10"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO se ejecuta `volcar` EL SISTEMA DEBE escribir solo los datos en stdout, sin JSON.",
+      "CUANDO restic falla a mitad EL SISTEMA DEBE salir con código distinto de 0.",
+      "CUANDO la salva no tiene manifiesto EL SISTEMA DEBE dar un error claro en stderr."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_salva.py"
+    ],
+    "checkpoint": "step-66-salva-volcar",
+    "files": [
+      "wie/servidor/wie_salva.py",
+      "tests/test_salva.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E11-T2",
+    "title": "Descargar una salva como zip",
+    "epic": "11-backup",
+    "dependencies": [
+      "E11-T1"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO termina EL SISTEMA DEBE dejar un zip que `_verificar_respaldo` acepta.",
+      "CUANDO se corta la conexión EL SISTEMA DEBE borrar el fichero parcial y salir con código 1.",
+      "CUANDO el zip ya existe EL SISTEMA DEBE preguntar antes de sobrescribirlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_salva.py",
+      "bash -n tests/e2e/linux.sh"
+    ],
+    "checkpoint": "step-67-salva-descargar",
+    "files": [
+      "wie/salva.py",
+      "tests/test_salva.py",
+      "tests/e2e/linux.sh"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E11-T3",
+    "title": "Réplica en el programa del VPS",
+    "epic": "11-backup",
+    "dependencies": [
+      "E1-T10"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el repositorio externo no existe (código 10) EL SISTEMA DEBE crearlo con `--copy-chunker-params`.",
+      "CUANDO `cat config` falla con otro código EL SISTEMA DEBE no intentar crearlo.",
+      "CUANDO la copia falla EL SISTEMA DEBE no borrar ninguna salva externa y conservar la salva local como correcta.",
+      "CUANDO se piden `estado`, `info` o cualquier error EL SISTEMA DEBE no mostrar las claves."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_salva.py"
+    ],
+    "checkpoint": "step-68-salva-replica",
+    "files": [
+      "wie/servidor/wie_salva.py",
+      "tests/test_salva.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E11-T4",
+    "title": "Comando wie backup replicate",
+    "epic": "11-backup",
+    "dependencies": [
+      "E11-T3"
+    ],
+    "priority": "p0",
+    "acceptance": [
+      "CUANDO el acceso falla EL SISTEMA DEBE no guardar nada y decir el motivo sin las claves.",
+      "CUANDO se envían las claves EL SISTEMA DEBE hacerlo solo por stdin.",
+      "CUANDO la URL no es `s3:https://` EL SISTEMA DEBE rechazarla.",
+      "CUANDO se usa `--json` EL SISTEMA DEBE no cambiar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_salva.py"
+    ],
+    "checkpoint": "step-69-salva-replicate",
+    "files": [
+      "wie/salva.py",
+      "tests/test_salva.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E11-T5",
+    "title": "Aviso y guía de recuperación",
+    "epic": "11-backup",
+    "dependencies": [
+      "E11-T2",
+      "E11-T4"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO falla un sitio EL SISTEMA DEBE llamar a `/fail` y no a la dirección normal.",
+      "CUANDO el aviso no responde EL SISTEMA DEBE dar la salva por buena.",
+      "CUANDO falta `restic` en el equipo EL SISTEMA DEBE decir cómo instalarlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_salva.py",
+      "grep -qi \"VPS nuevo\" README.md"
+    ],
+    "checkpoint": "step-70-salva-aviso",
+    "files": [
+      "wie/servidor/wie_salva.py",
+      "wie/salva.py",
+      "README.md",
+      "tests/test_salva.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E12-T1",
+    "title": "Administradores",
+    "epic": "12-access",
+    "dependencies": [
+      "E1-T8"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO solo hay un administrador EL SISTEMA DEBE negarse a quitarlo.",
+      "CUANDO se crea uno EL SISTEMA DEBE enviar la clave solo por stdin.",
+      "CUANDO se listan EL SISTEMA DEBE no mostrar correos."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_access.py tests/test_importar.py"
+    ],
+    "checkpoint": "step-71-acceso",
+    "files": [
+      "wie/access.py",
+      "wie/importar.py",
+      "wie/cli.py",
+      "tests/test_access.py",
+      "tests/test_importar.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E12-T2",
+    "title": "Tareas programadas",
+    "epic": "12-access",
+    "dependencies": [
+      "E1-T8",
+      "E1-T5"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO el dominio es `ejemplo.com` EL SISTEMA DEBE crear `/etc/cron.d/wie-ejemplo-com`.",
+      "CUANDO falla la creación del fichero EL SISTEMA DEBE no tocar `DISABLE_WP_CRON`.",
+      "CUANDO `DISABLE_WP_CRON` está activo y nadie lanza el cron EL SISTEMA DEBE dar riesgo alto."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_cron.py"
+    ],
+    "checkpoint": "step-72-cron",
+    "files": [
+      "wie/cron.py",
+      "wie/cli.py",
+      "tests/test_cron.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E12-T3",
+    "title": "Prueba de correo y documentación",
+    "epic": "12-access",
+    "dependencies": [
+      "E1-T4",
+      "E1-T5"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO `wp_mail` devuelve verdadero EL SISTEMA DEBE no afirmar que el correo llegó.",
+      "CUANDO no se encuentra DKIM EL SISTEMA DEBE dar «desconocido».",
+      "CUANDO el motivo lleva un correo distinto al de `--to` EL SISTEMA DEBE taparlo.",
+      "CUANDO se usa `--json` EL SISTEMA DEBE dar DNS y puertos sin enviar nada."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_mail.py",
+      "grep -q \"wie access\" README.md",
+      "grep -q \"wie cron\" README.md",
+      "grep -q \"wie mail\" README.md"
+    ],
+    "checkpoint": "step-73-correo",
+    "files": [
+      "wie/mail.py",
+      "wie/domain.py",
+      "wie/cli.py",
+      "README.md",
+      "tests/test_mail.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E13-T1",
+    "title": "Contenido del informe",
+    "epic": "13-report",
+    "dependencies": [
+      "E3-T10"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO hay un hallazgo alto EL SISTEMA DEBE dar «Necesita atención».",
+      "CUANDO los datos llevan IP, rutas, correos o el nombre de un plugin vulnerable EL SISTEMA DEBE dejarlos fuera.",
+      "CUANDO no hay historial EL SISTEMA DEBE decir «Sin cambios registrados este periodo»."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_report.py"
+    ],
+    "checkpoint": "step-74-informe-contenido",
+    "files": [
+      "wie/report/__init__.py",
+      "tests/test_report.py"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "E13-T2",
+    "title": "Página HTML y comando",
+    "epic": "13-report",
+    "dependencies": [
+      "E13-T1"
+    ],
+    "priority": "p1",
+    "acceptance": [
+      "CUANDO un resumen contiene `<script>` EL SISTEMA DEBE mostrarlo como texto.",
+      "CUANDO se genera EL SISTEMA DEBE no contener ninguna dirección `http` de recursos externos.",
+      "CUANDO el fichero ya existe EL SISTEMA DEBE preguntar antes de sobrescribirlo."
+    ],
+    "verify": [
+      "uv run --no-project pytest -q tests/test_report.py",
+      "grep -q \"wie report\" README.md"
+    ],
+    "checkpoint": "step-75-informe-html",
+    "files": [
+      "wie/report/__init__.py",
+      "wie/report/plantilla.html",
+      "wie/cli.py",
+      "README.md",
+      "tests/test_report.py"
+    ],
+    "status": "pending"
+  }
+]

@@ -1,0 +1,72 @@
+# Planes de `wie`
+
+Guías para programar las funciones que faltan. Están escritas para un modelo de IA que no conoce el proyecto: cada una trae sus decisiones, sus órdenes ya probadas y sus tareas.
+
+- [tasks.json](tasks.json): lista de tareas. **Único sitio donde se guarda el estado.**
+- [epics/](epics): una guía por función. La carpeta se llama así porque es donde la busca `/the-architect:architect-next docs/planes`.
+
+**Idea central:** `wie check` dice qué está mal y con qué comando se arregla. Cada arreglo guarda una copia, pregunta una vez, cambia, comprueba la web y, si empeora, ofrece volver atrás.
+
+## Orden
+
+| Tanda | Guía | Para qué |
+|---|---|---|
+| 1 | [01 base](epics/01-base.md) | Comandos en inglés, abrir un sitio, copias, `wie undo`, `wie sites` |
+| 1 | [02 cache](epics/02-cache.md) | Vaciar las cachés de un solo sitio |
+| 1 | [03 check](epics/03-check.md) | Revisar servidor, PHP, WordPress, seguridad y caducidades |
+| 1 | [04 update](epics/04-update.md) | Actualizar uno a uno, con vuelta atrás |
+| 1 | [05 db](epics/05-db.md) | Limpiar, reparar y reemplazar en la base de datos |
+| 1 | [06 ssl](epics/06-ssl.md) | Dominio y certificado: poner en marcha y reparar |
+| 1 | [07 php](epics/07-php.md) | Cambiar de versión con ensayo, y límites |
+| 2 | [08 rescue](epics/08-rescue.md) | Sitio caído |
+| 2 | [09 files](epics/09-files.md) | Ficheros alterados, permisos y pasos tras un hackeo |
+| 3 | [10 local](epics/10-local.md) | Copia de producción en Local |
+| 3 | [11 backup](epics/11-backup.md) | Salvas fuera del VPS y descarga |
+| 3 | [12 access](epics/12-access.md) | Administradores, cron y correo |
+| 3 | [13 report](epics/13-report.md) | Informe para el cliente |
+
+01 y 02 van primero: las demás las usan. Después, una guía se puede adelantar si las tareas de las que depende están hechas; `07`, `08` y `13` necesitan alguna de la `03`.
+
+**Cada comando se usa en un sitio real antes de empezar la guía siguiente.** Esa prueba la hace el usuario.
+
+## Reglas para quien programe
+
+1. Lee `AGENTS.md`, esta página y la guía entera de tu tarea.
+2. **Una tarea cada vez**: la que esté `in_progress`; si no hay, la primera `pending` cuyas dependencias estén en `done`. Márcala `in_progress` antes de tocar código.
+3. Primero los tests. Ejecuta todos los comandos de su `verify` y después `uv run --no-project pytest -q`.
+4. Si todo pasa: márcala `done` y haz un commit pequeño en español con la etiqueta de `checkpoint` en el mensaje. Una etiqueta de git local es opcional. **Sin push.**
+5. No cambies un comando de `verify` para que pase.
+6. **No te conectes a servidores reales.** Los tests simulan SSH.
+7. Sin dependencias nuevas. Biblioteca estándar, Typer, Rich y prompt_toolkit.
+8. Comandos, opciones y ficheros nuevos en inglés. Código interno, mensajes y ayuda en español.
+9. Solo dos argumentos, `[servidor] [sitio]`; lo demás, opciones.
+10. `--json` nunca pregunta ni escribe. Códigos: 0 bien, 1 error, 2 algo que atender o cancelado.
+11. Todo valor que entra en un script de shell pasa por `shlex.quote`. Todo lo que llega del servidor pasa por `limpio` antes de mostrarse.
+12. Si la guía no coincide con el código, o falta un dato, **para y pregunta**. Los números de línea son del commit `f1e2703`: si no cuadran, busca por nombre.
+
+## Qué servidores
+
+| Función | Dónde |
+|---|---|
+| WordPress: `cache`, `update`, `db`, `files`, `access`, `cron`, `mail` | Cualquier hosting con SSH y WP-CLI 2.12 o 3.x |
+| Servidor: servicios, `php`, `ssl`, caché de nginx | WordOps, y Debian o Ubuntu con nginx |
+| cPanel, Plesk, Apache | Solo diagnóstico |
+| Multisitio | Se detecta; `wie` no lo modifica |
+
+## Más adelante
+
+Ayuda y mensajes en inglés (`--lang en`), staging en el VPS, crear un sitio desde cero, subir un tema de local a producción, rendimiento por plugin, análisis de bots, actualizar todos los sitios de una vez y publicar en PyPI.
+
+## Descartado
+
+| Qué | Por qué |
+|---|---|
+| Monitorización propia | Basta con `--ping-url` y un servicio gratuito |
+| Borrar imágenes «sin usar» | No se puede saber con seguridad |
+| Interfaz web, plugin de WordPress, Docker | Regla de `AGENTS.md` |
+| Multisitio | Duplica los casos de cada comando |
+| API de Wordfence | Exige clave; WPVulnerability no |
+
+## Fuentes
+
+Comprobadas el 2026-12-23: [WordOps 3.23.1](https://github.com/WordOps/WordOps/tree/v3.23.1/wo) · [WP-CLI 3.0](https://make.wordpress.org/cli/2026/12/01/wp-cli-v3-0-0-release-notes/) · [versiones de PHP](https://www.php.net/supported-versions.php) y [endoflife.date](https://endoflife.date/php) · [Redis Object Cache](https://github.com/rhubarbgroup/redis-cache) · [Action Scheduler](https://github.com/woocommerce/action-scheduler) · [WPVulnerability](https://www.wpvulnerability.com/) · [RDAP de IANA](https://data.iana.org/rdap/dns.json) · restic: [copiar repositorios](https://restic.readthedocs.io/en/stable/045_working_with_repos.html) y [B2](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) · [Local](https://localwp.com/help-docs/how-to-import-a-wordpress-site-into-local/)

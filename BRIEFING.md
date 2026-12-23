@@ -394,7 +394,7 @@ wie salva quitar usuario@vps sitio
   - Mac: `~/WIE-Backups/<sitio>/` (fuera de `~/Local Sites/`, para que borrar o reconstruir un sitio nunca borre sus backups).
   - VPS: un volumen aparte si lo hay; si no, `/var/www/wie-salvas/<sitio>/`, solo para root y nunca dentro de una raíz web.
   - `wie` comprueba que el destino no está dentro de la ruta de WordPress ni es accesible por web, y se niega si lo está.
-- **Destino remoto preferido: Backblaze B2.** restic lo soporta de forma nativa (`b2:bucket:/ruta`) y también por su API compatible con S3.
+- **Destino remoto preferido: Backblaze B2.** Se usa por su API compatible con S3 (`s3:https://…`), que es lo que recomienda hoy restic; su conector `b2:` tiene problemas al tratar errores.
   - Configuración: `wie backup remote add revival --b2 bucket/ruta`, que pide el *keyID* y la *applicationKey* y los guarda en el Llavero de macOS (o en un fichero de entorno con permisos 600 en el VPS).
   - Usar una **application key limitada a ese bucket**, no la clave maestra de la cuenta.
   - Activar en el bucket la retención de versiones (o *Object Lock*) para proteger los backups ante borrados accidentales o ransomware.
@@ -423,6 +423,8 @@ Estas operaciones actúan sobre el **VPS** (por SSH) o sobre el sitio de Local. 
 - En Local, el SSL es el propio de Local ("Trust"); `wie ssl` solo informa.
 
 ### 21.2 Cachés (`wie cache flush`)
+> Corregido el 2026-12-23: solo se vacían las cachés **de ese sitio**. `wo clean --all` y `redis-cli flushall` afectan a todos los sitios y aplicaciones del servidor. Ver [docs/planes/epics/02-cache.md](docs/planes/epics/02-cache.md).
+
 Un solo comando que vacía **todas las capas** que encuentre, en orden de dentro hacia fuera:
 1. Caché de objetos de WordPress (`wp cache flush`) y Redis/Memcached si está activo.
 2. Transients (`wp transient delete --all`).
@@ -508,7 +510,9 @@ Un fichero de configuración por sitio (`~/.wie/sites/<sitio>.toml`) con: nombre
 
 ## 24. Hoja de ruta reorganizada (sustituye a la sección 13)
 
-Esta es la referencia de prioridades. Las secciones 5 y 18 a 23 describen cada función; aquí se decide **cuándo** se construye.
+> **Vigente desde el 2026-12-23:** el orden, las guías y el estado están en [docs/planes/](docs/planes/README.md). Las tablas de abajo quedan como historia. Los comandos se llaman ahora en inglés: `wie scan` es `wie check`; `wie malware`, `wie files`; `wie check-dns`, `wie ssl status`; `wie sites` y `wie update` no cambian. Siguen pendientes y sin guía: reconstrucción limpia, servidor MCP y extensión de VS Code.
+
+Esta era la referencia de prioridades. Las secciones 5 y 18 a 23 describen cada función; aquí se decidía **cuándo** se construye.
 
 ### v1 — Lo necesario para el caso revival.ec (primero)
 Desde el primer día se trabaja con **Claude Code como asistente en el terminal** (sección 25.1); por eso toda salida de `wie` debe tener `--json`.
