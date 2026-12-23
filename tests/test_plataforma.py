@@ -96,3 +96,16 @@ def test_dns_por_https_cuando_no_hay_dig(monkeypatch):
     monkeypatch.setattr(im.urllib.request, "urlopen", abrir)
     assert im._resolver("dns.com", "NS") == ["ns1.dns.com"]
     assert "name=dns.com&type=NS" in pedidas[0]
+
+
+def test_abrir_la_conexion_no_se_traga_las_respuestas(monkeypatch):
+    """ssh lee la entrada aunque no la use: sin cerrarla, se come lo que se teclee o canalice."""
+    vistos = []
+
+    def run(cmd, **kw):
+        vistos.append(kw.get("stdin"))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(im.subprocess, "run", run)
+    im._conectar("u@h", [], None, None)
+    assert vistos == [subprocess.DEVNULL]

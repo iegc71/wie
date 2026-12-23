@@ -636,10 +636,10 @@ def _conectar(servidor: str, ssh_opts: list[str], identity: Path | None, port: i
     comando = ["ssh", *ssh_opts, "--", servidor, ":"]
     while True:
         try:
-            r = subprocess.run(comando, check=False)
+            r = subprocess.run(comando, stdin=subprocess.DEVNULL, check=False)
             if r.returncode != 0:
                 time.sleep(3)  # un corte transitorio al abrir se distingue reintentando
-                r = subprocess.run(comando, check=False)
+                r = subprocess.run(comando, stdin=subprocess.DEVNULL, check=False)
         except FileNotFoundError:
             raise _ImportarError("no se encontró el comando 'ssh'. Instala OpenSSH.") from None
         if r.returncode == 0:

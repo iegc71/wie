@@ -533,7 +533,7 @@ def _run_download(cmd: list[str], accion: str) -> None:
     piezas no necesitan prompts. En pantalla quedan solo las líneas de acción.
     """
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     except FileNotFoundError as exc:
         raise _ExportDownloadError(
             f"no se encontró el comando '{cmd[0]}' al {accion}. "
@@ -664,6 +664,7 @@ def _remote_wp_content_size(
     try:
         result = subprocess.run(
             ["ssh", *ssh_opts, "--", servidor, script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=60,
@@ -706,6 +707,7 @@ def _remote_has_tar_gzip(servidor: str, ssh_opts: list[str]) -> bool:
     try:
         result = subprocess.run(
             ["ssh", *ssh_opts, "--", servidor, script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=60,
@@ -747,6 +749,7 @@ def _stream_wp_content_targz_to_zip(
         with tempfile.TemporaryFile(mode="w+b") as err_file:
             proc = subprocess.Popen(
                 ["ssh", *ssh_opts, "--", servidor, script],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=err_file,
             )
@@ -840,6 +843,7 @@ def _stream_wp_content_to_zip(
         with tempfile.TemporaryFile(mode="w+b") as err_file:
             proc = subprocess.Popen(
                 ["ssh", *ssh_opts, "--", servidor, script],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=err_file,
             )
@@ -999,6 +1003,7 @@ def _remote_table_sizes(
     try:
         result = subprocess.run(
             ["ssh", *ssh_opts, "--", servidor, script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=60,
@@ -1032,7 +1037,7 @@ def _remote_preflight(
     """Chequea en el servidor (primero) si hay WP-CLI o un volcado nativo."""
     cmd = ["ssh", *ssh_opts, "--", servidor, _REMOTE_PREFLIGHT_SCRIPT]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     except FileNotFoundError as exc:
         raise _ExportDownloadError(
             "no se encontró el comando 'ssh' al comprobar el servidor. "
@@ -1363,14 +1368,14 @@ def exportar_command(
     auth_cmd = ["ssh", *_ssh_options(identity, port, control_path), "--", servidor, ":"]
     while True:
         try:
-            auth_result = subprocess.run(auth_cmd, check=False)
+            auth_result = subprocess.run(auth_cmd, stdin=subprocess.DEVNULL, check=False)
             if auth_result.returncode != 0:
                 # Un «Connection closed by ...» al abrir la conexión puede ser
                 # un corte transitorio del servidor (carga, límite de
                 # sesiones): un reintento tras una pausa lo distingue de un
                 # fallo permanente.
                 time.sleep(3)
-                auth_result = subprocess.run(auth_cmd, check=False)
+                auth_result = subprocess.run(auth_cmd, stdin=subprocess.DEVNULL, check=False)
         except FileNotFoundError:
             _error_echo(
                 "Error: no se encontró el comando 'ssh'. Instala OpenSSH o ejecuta wie "
@@ -1409,6 +1414,7 @@ def exportar_command(
                 progress.add_task("Buscando sitios", total=None)
                 result = subprocess.run(
                     ssh_cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     text=True, encoding="utf-8", errors="replace",
                     timeout=300,
