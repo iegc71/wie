@@ -1,4 +1,4 @@
-"""`wie salva`: salvas diarias, semanales y mensuales de los sitios del VPS.
+"""`wie backup`: salvas diarias, semanales y mensuales de los sitios del VPS.
 
 El trabajo lo hace `wie/servidor/wie_salva.py`, que se instala en el VPS y
 corre allí como root (con un temporizador de systemd para la salva diaria).
@@ -53,7 +53,8 @@ salva_app = typer.Typer(
     help="Salvas programadas de los sitios del VPS y restauración por fecha.",
     no_args_is_help=True,
 )
-app.add_typer(salva_app, name="salva")
+app.add_typer(salva_app, name="backup")
+app.add_typer(salva_app, name="salva", hidden=True)
 
 
 class _SalvaError(Exception):
@@ -121,10 +122,10 @@ class _Vps:
     def exigir_instalado(self) -> None:
         huella = self.huella_instalada()
         if not huella:
-            raise _SalvaError("las salvas no están configuradas en este VPS: ejecuta antes `wie salva programar`.")
+            raise _SalvaError("las salvas no están configuradas en este VPS: ejecuta antes `wie backup schedule`.")
         if huella != hashlib.sha256(_programa_local()).hexdigest():
             _aviso_echo(
-                "El VPS tiene otra versión del programa de salvas; `wie salva programar` la actualiza.",
+                "El VPS tiene otra versión del programa de salvas; `wie backup schedule` la actualiza.",
                 err=True,
             )
 
@@ -368,14 +369,15 @@ _PUERTO = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=6553
 _JSON = typer.Option(False, "--json", help="Salida JSON; en órdenes que cambian algo, solo el plan.")
 
 
-@salva_app.command("programar")
+@salva_app.command("programar", hidden=True)
+@salva_app.command("schedule")
 def programar(
     servidor: str | None = _SERVIDOR,
     identity: Path | None = _IDENTIDAD,
     port: int | None = _PUERTO,
-    sitio: list[str] = typer.Option([], "--sitio", help="Sitio a salvar (repetible); si falta, se pregunta."),
+    sitio: list[str] = typer.Option([], "--site", "--sitio", help="Sitio a salvar (repetible); si falta, se pregunta."),
     destino: str | None = typer.Option(None, "--dest", "--destino", help="Carpeta del VPS para las salvas."),
-    hora: str | None = typer.Option(None, "--hora", help="Hora de la salva diaria (HH:MM, hora del servidor)."),
+    hora: str | None = typer.Option(None, "--time", "--hora", help="Hora de la salva diaria (HH:MM, hora del servidor)."),
     as_json: bool = _JSON,
 ) -> None:
     """Elige los sitios y programa su salva diaria (7 diarias, 4 semanales y 4 mensuales)."""
@@ -485,7 +487,8 @@ def _args_sitio(sitio: str | None) -> list[str]:
 _SITIO = typer.Argument(None, help="Dominio del sitio; si falta, todos o se pregunta.")
 
 
-@salva_app.command("ahora")
+@salva_app.command("ahora", hidden=True)
+@salva_app.command("now")
 def ahora(
     servidor: str | None = _SERVIDOR, sitio: str | None = _SITIO,
     identity: Path | None = _IDENTIDAD, port: int | None = _PUERTO, as_json: bool = _JSON,
@@ -518,7 +521,8 @@ def _tabla_de(sitio: dict, numerada: bool = False) -> None:
     Console().print(tabla)
 
 
-@salva_app.command("lista")
+@salva_app.command("lista", hidden=True)
+@salva_app.command("list")
 def lista(
     servidor: str | None = _SERVIDOR, sitio: str | None = _SITIO,
     identity: Path | None = _IDENTIDAD, port: int | None = _PUERTO, as_json: bool = _JSON,
@@ -536,12 +540,13 @@ def lista(
                 if not s["activo"]:
                     _secundario_echo(f"{s['sitio']}: ya no está programado; sus salvas se conservan.")
                 if s["a_medias"]:
-                    _error_echo(f"{s['sitio']}: hay una restauración a medias; ejecuta `wie salva recuperar`.")
+                    _error_echo(f"{s['sitio']}: hay una restauración a medias; ejecuta `wie backup recover`.")
         if not any(s["salvas"] for s in datos["sitios"]):
             raise typer.Exit(code=2)
 
 
-@salva_app.command("estado")
+@salva_app.command("estado", hidden=True)
+@salva_app.command("status")
 def estado(
     servidor: str | None = _SERVIDOR,
     identity: Path | None = _IDENTIDAD, port: int | None = _PUERTO, as_json: bool = _JSON,
@@ -554,7 +559,7 @@ def estado(
         if d["volumen_error"]:
             avisos.append(d["volumen_error"])
         if d["temporizador"] != "active":
-            avisos.append("el temporizador no está activo: `wie salva programar` lo vuelve a activar.")
+            avisos.append("el temporizador no está activo: `wie backup schedule` lo vuelve a activar.")
         for s in d["sitios"]:
             if s["atrasada"]:
                 avisos.append(f"{s['sitio']}: más de 48 horas sin una salva correcta.")
@@ -563,7 +568,7 @@ def estado(
             if s["comprobacion_ok"] is False:
                 avisos.append(f"{s['sitio']}: la verificación de las salvas falló.")
             if s["a_medias"]:
-                avisos.append(f"{s['sitio']}: restauración a medias; ejecuta `wie salva recuperar`.")
+                avisos.append(f"{s['sitio']}: restauración a medias; ejecuta `wie backup recover`.")
         if as_json:
             _json("salva estado", avisos=avisos, **d)
         else:
@@ -579,7 +584,8 @@ def estado(
             raise typer.Exit(code=2)
 
 
-@salva_app.command("probar")
+@salva_app.command("probar", hidden=True)
+@salva_app.command("test")
 def probar(
     servidor: str | None = _SERVIDOR, sitio: str | None = _SITIO,
     identity: Path | None = _IDENTIDAD, port: int | None = _PUERTO, as_json: bool = _JSON,
@@ -619,7 +625,8 @@ def _elegir_numero(pregunta: str, total: int) -> int | None:
         _error_echo("Error: escribe un número de la lista.")
 
 
-@salva_app.command("restaurar")
+@salva_app.command("restaurar", hidden=True)
+@salva_app.command("restore")
 def restaurar(
     servidor: str | None = _SERVIDOR, sitio: str | None = _SITIO,
     identity: Path | None = _IDENTIDAD, port: int | None = _PUERTO, as_json: bool = _JSON,
@@ -684,7 +691,7 @@ def restaurar(
             r = vps.programa("aplicar", "--sitio", nombre, "--salva", salva["id"])
         except KeyboardInterrupt:
             _aviso_echo(
-                "La restauración sigue en el VPS aunque cortes aquí. Compruébala con `wie salva estado`."
+                "La restauración sigue en el VPS aunque cortes aquí. Compruébala con `wie backup status`."
             )
             raise typer.Exit(code=130) from None
         _exito_echo(f"{nombre} restaurado al {_fecha_corta(r['fecha'])}.")
@@ -701,7 +708,8 @@ def restaurar(
             _exito_echo("Salva puntual borrada.")
 
 
-@salva_app.command("recuperar")
+@salva_app.command("recuperar", hidden=True)
+@salva_app.command("recover")
 def recuperar(
     servidor: str | None = _SERVIDOR,
     sitio: str = typer.Argument(..., help="Dominio del sitio."),
@@ -719,7 +727,8 @@ def recuperar(
         _exito_echo(f"{sitio} recuperado.")
 
 
-@salva_app.command("quitar")
+@salva_app.command("quitar", hidden=True)
+@salva_app.command("remove")
 def quitar(
     servidor: str | None = _SERVIDOR,
     sitio: str = typer.Argument(..., help="Dominio del sitio."),

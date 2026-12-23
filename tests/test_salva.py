@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -218,9 +219,9 @@ def test_parse_seleccion():
 
 
 def test_salva_aparece_en_la_ayuda():
-    assert "salva" in runner.invoke(app, ["help"]).output
+    assert "backup" in runner.invoke(app, ["help"]).output
     salida = runner.invoke(app, ["salva", "--help"]).output
-    for orden in ("programar", "ahora", "lista", "estado", "probar", "restaurar", "recuperar", "quitar"):
+    for orden in ("schedule", "now", "list", "status", "test", "restore", "recover", "remove"):
         assert orden in salida
 
 
@@ -276,6 +277,73 @@ def test_programar_json_es_solo_el_plan(vps_falso):
     assert [s["nombre"] for s in plan["sitios"]] == ["a.com"]
     assert plan["destinos"][0]["ruta"] == "/mnt/data/wie-salvas"
     assert _solo_lectura(vps_falso.ordenes)
+
+
+# --- Comandos en inglés ----------------------------------------------------
+
+
+ORDENES = {
+    "programar": "schedule",
+    "ahora": "now",
+    "lista": "list",
+    "estado": "status",
+    "probar": "test",
+    "restaurar": "restore",
+    "recuperar": "recover",
+    "quitar": "remove",
+}
+
+
+def _listados(args) -> set[str]:
+    """Los nombres de la primera columna de una ayuda."""
+    r = runner.invoke(app, args)
+    assert r.exit_code == 0
+    salida = re.sub(r"\x1b\[[0-9;]*m", "", r.output)  # en CI la ayuda lleva color
+    return set(re.findall(r"^[│|] ([a-z][a-z-]*)\s", salida, re.MULTILINE))
+
+
+@pytest.mark.parametrize("args", [["--help"], ["help"]])
+def test_la_ayuda_muestra_backup_y_no_salva(args):
+    listados = _listados(args)
+    assert "backup" in listados and "salva" not in listados
+    assert "wie salva" not in runner.invoke(app, args).output
+
+
+def test_la_ayuda_de_backup_lista_solo_las_ordenes_en_ingles():
+    assert _listados(["backup", "--help"]) == set(ORDENES.values())
+
+
+@pytest.mark.parametrize("viejo, nuevo", ORDENES.items())
+def test_la_orden_vieja_se_comporta_igual(vps_falso, viejo, nuevo):
+    args = ["u@vps", "a.com"] if viejo in ("recuperar", "quitar") else ["u@vps"]
+    antes = runner.invoke(app, ["salva", viejo, *args, "--json"])
+    ordenes_antes, vps_falso.ordenes = vps_falso.ordenes, []
+    ahora = runner.invoke(app, ["backup", nuevo, *args, "--json"])
+    assert (ahora.exit_code, ahora.stdout) == (antes.exit_code, antes.stdout)
+    assert vps_falso.ordenes == ordenes_antes
+    # La clave «command» de --json no cambia con el nombre nuevo.
+    assert json.loads(ahora.stdout[ahora.stdout.index("{"):])["command"] == f"salva {viejo}"
+
+
+def test_salva_programar_pregunta_lo_mismo_que_backup_schedule(vps_falso):
+    antes = runner.invoke(app, ["salva", "programar", "u@vps"], input="1\n1\n\nn\n")
+    ordenes_antes, vps_falso.ordenes = vps_falso.ordenes, []
+    ahora = runner.invoke(app, ["backup", "schedule", "u@vps"], input="1\n1\n\nn\n")
+    assert (ahora.exit_code, ahora.output) == (antes.exit_code, antes.output)
+    assert vps_falso.ordenes == ordenes_antes
+
+
+@pytest.mark.parametrize("sitio, hora", [("--site", "--time"), ("--sitio", "--hora")])
+def test_programar_acepta_las_opciones_nuevas_y_las_viejas(vps_falso, sitio, hora):
+    args = ["backup", "schedule", "u@vps", sitio, "a.com", hora, "04:30"]
+    r = runner.invoke(app, args, input="1\nn\n")
+    assert r.exit_code == 2 and "no se ha cambiado nada" in r.output
+    assert "Sitios programados: a.com" in r.output and "cada día a las 04:30" in r.output
+
+
+def test_los_mensajes_nombran_el_comando_nuevo(vps_falso):
+    r = runner.invoke(app, ["backup", "status", "u@vps"])
+    assert r.exit_code == 1 and "`wie backup schedule`" in r.output
 
 
 def test_sin_sudo_no_sigue(vps_falso, monkeypatch):

@@ -19,16 +19,16 @@ Comandos que ya funcionan:
 | `wie help` | Lista los comandos con descripción y ejemplos. |
 | `wie migration-guide` | Explica, paso a paso, cómo preparar a mano el respaldo (wp-config.php + wp-content + base de datos) y cómo juntarlo en un zip. |
 | `wie export <servidor>` | Descubre por SSH los WordPress de un servidor, eliges uno y descarga su respaldo en un zip con el nombre del sitio. |
-| `wie salva <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
+| `wie backup <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
 | `wie import <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 
 Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): revisar un
 sitio, vaciar sus cachés, actualizarlo, limpiar la base de datos, SSL, PHP,
 rescate, ficheros, copia en Local, salvas externas e informe.
 
-Los comandos están pasando a llamarse en inglés (`wie salva` todavía no). Los
-nombres anteriores (`exportar`, `importar`, `como-migrar` y las opciones
-`--dominio` y `--destino`) siguen funcionando.
+Los comandos se llaman en inglés. Los nombres anteriores (`exportar`,
+`importar`, `como-migrar`, `salva` y sus órdenes, y las opciones `--dominio`,
+`--destino`, `--sitio` y `--hora`) siguen funcionando.
 
 `wie import` está probado de punta a punta con un VPS simulado en local. En
 un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
@@ -36,12 +36,12 @@ un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
 ## Instalación
 
 `wie` se instala en tu computadora. En los servidores no hay que instalar
-`wie` a mano: `wie salva programar` copia allí lo que necesita.
+`wie` a mano: `wie backup schedule` copia allí lo que necesita.
 
 | Sistema | Estado |
 |---|---|
 | macOS | Usado en real; tests en cada cambio. |
-| Linux | Probado en cada cambio sobre Ubuntu: `salva`, `export` e `import` de punta a punta. |
+| Linux | Probado en cada cambio sobre Ubuntu: `backup`, `export` e `import` de punta a punta. |
 | Windows (nativo) | Los tests del programa pasan en cada cambio; **todavía no se ha probado contra un servidor real**. Exige la clave SSH en `ssh-agent`. |
 | Windows con WSL2 | Es un Linux; sin probar aparte. |
 
@@ -76,7 +76,7 @@ sudo dnf install -y git curl openssh-clients bind-utils
 sudo pacman -S --needed git curl openssh bind
 ```
 
-Si usas `wie salva` desde un escritorio con llavero (GNOME, KDE), instala
+Si usas `wie backup` desde un escritorio con llavero (GNOME, KDE), instala
 también `libsecret-tools` (`libsecret` en Fedora y Arch) para que guarde allí la
 clave de las salvas.
 
@@ -146,7 +146,7 @@ guardar escribe `/mnt/c/Users/TU_USUARIO/Downloads`.
 
 ### La clave de las salvas
 
-`wie salva` guarda una copia de la clave de cifrado en el Llavero de macOS, en
+`wie backup` guarda una copia de la clave de cifrado en el Llavero de macOS, en
 el llavero del escritorio en Linux o en el Administrador de credenciales de
 Windows. En un Linux sin escritorio (o en WSL) no hay llavero: el comando te
 avisa, y debes copiar tú la clave del servidor
@@ -171,7 +171,7 @@ uv tool uninstall wie            # desinstalar
 |---|---|
 | `wie export` | Acceso SSH. WP-CLI es opcional (hay vía nativa con `mysqldump`). |
 | `wie import` | Acceso SSH, WordPress limpio, WP-CLI, `tar` y `gzip`. |
-| `wie salva` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
+| `wie backup` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
 
 ### Para desarrollar
 
@@ -297,21 +297,21 @@ quieres borrarlos ya.
 
 Con `--json` solo comprueba y devuelve el plan: nunca cambia nada.
 
-## `wie salva`
+## `wie backup`
 
 Salva a diario los sitios WordPress que elijas en un VPS y permite volver a una
 fecha. El trabajo lo hace un programa que se instala en el VPS, así que tu Mac
 no tiene que estar encendido.
 
 ```bash
-wie salva programar usuario@IP -i ~/.ssh/mi-clave   # elegir sitios, ubicación y hora
-wie salva lista usuario@IP                          # fechas disponibles
-wie salva probar usuario@IP                         # comprueba que se pueden restaurar
-wie salva restaurar usuario@IP ejemplo.com          # volver a una fecha
-wie salva estado usuario@IP                         # última salva, errores y espacio
-wie salva ahora usuario@IP ejemplo.com              # salva en el momento
-wie salva quitar usuario@IP ejemplo.com             # dejar de salvar un sitio
-wie salva recuperar usuario@IP ejemplo.com          # si una restauración se quedó a medias
+wie backup schedule usuario@IP -i ~/.ssh/mi-clave   # elegir sitios, ubicación y hora
+wie backup list usuario@IP                          # fechas disponibles
+wie backup test usuario@IP                          # comprueba que se pueden restaurar
+wie backup restore usuario@IP ejemplo.com           # volver a una fecha
+wie backup status usuario@IP                        # última salva, errores y espacio
+wie backup now usuario@IP ejemplo.com               # salva en el momento
+wie backup remove usuario@IP ejemplo.com            # dejar de salvar un sitio
+wie backup recover usuario@IP ejemplo.com           # si una restauración se quedó a medias
 ```
 
 Necesita en el VPS: `sudo` sin contraseña (o root), WP-CLI, Python 3.10+,
@@ -358,9 +358,9 @@ Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
 ## Principios
 
 - **Solo lectura** por defecto. Solo escriben `wie import` (en el VPS de
-  destino) y `wie salva` (en tu VPS), siempre tras tu confirmación. Nunca se
+  destino) y `wie backup` (en tu VPS), siempre tras tu confirmación. Nunca se
   escribe en el sitio origen.
-- Nada se borra sin respaldo: `wie import` y `wie salva restaurar` guardan
+- Nada se borra sin respaldo: `wie import` y `wie backup restore` guardan
   antes el estado actual. «Limpiar» consiste en no copiar algo al sitio
   reconstruido.
 - **Sin secretos en la salida**: nunca se leen ni se muestran credenciales
