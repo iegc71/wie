@@ -17,6 +17,13 @@ GIT = {"push", "commit", "stash", "reset", "clean", "rebase", "merge", "checkout
 WIE_SIN_RED = {"--help", "--version", "help", "version"}
 OPCIONES_CON_VALOR = {"-C", "-c", "--project", "--directory", "--with", "--python", "-p"}
 SEPARADOR = re.compile(r"[;&|()\n`]+")
+# El texto de un heredoc es un dato, salvo que la línea lo pase a un intérprete de shell.
+HEREDOC = re.compile(r"^(?P<linea>[^\n]*<<-?\s*(['\"]?)(?P<fin>\w+)\2[^\n]*)\n.*?^\s*(?P=fin)[ \t]*$", re.S | re.M)
+SHELL = re.compile(r"\b(?:ba|z|da)?sh\b")
+
+
+def sin_heredocs(orden: str) -> str:
+    return HEREDOC.sub(lambda m: m[0] if SHELL.search(m["linea"]) else m["linea"], orden)
 
 
 def segmentos(orden: str) -> list[list[str]]:
@@ -71,7 +78,7 @@ def main() -> None:
     if not str(datos.get("agent_type", "")).startswith("wie-"):
         return
     orden = datos.get("tool_input", {}).get("command", "")
-    for palabras in segmentos(orden):
+    for palabras in segmentos(sin_heredocs(orden)):
         if m := motivo(palabras):
             print(f"Bloqueado: {m}", file=sys.stderr)
             raise SystemExit(2)
