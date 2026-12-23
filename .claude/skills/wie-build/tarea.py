@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Consulta y cambia el estado de docs/planes/tasks.json. Uso: list | next [guía] | show ID | start ID | done ID"""
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parents[3]
+FICHERO = RAIZ / "docs/planes/tasks.json"
+TODOS = "uv run --no-project pytest -q"
+
+
+def salir(mensaje: str):
+    print(mensaje, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def guardar(tareas: list[dict]) -> None:
+    temporal = FICHERO.with_suffix(".tmp")
+    temporal.write_text(json.dumps(tareas, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    temporal.replace(FICHERO)
+
+
+def faltan(tarea: dict, por_id: dict) -> list[str]:
+    return [d for d in tarea["dependencies"] if por_id[d]["status"] != "done"]
+
+
+def mostrar(tarea: dict, por_id: dict) -> None:
+    print(f"{tarea['id']} · {tarea['title']} · {tarea['status']}")
+    print(f"Guía: docs/planes/epics/{tarea['epic']}.md · Etiqueta: {tarea['checkpoint']}")
+    print(f"Espera a: {', '.join(faltan(tarea, por_id)) or 'nada'}")
+    for titulo, clave in (("Ficheros", "files"), ("Terminado cuando", "acceptance"), ("Verify", "verify")):
+        print(f"\n{titulo}:")
+        for n, linea in enumerate(tarea[clave], 1):
+            print(f"  {n}. {linea}")
+
+
+def listar(tareas: list[dict]) -> None:
+    for guia in dict.fromkeys(t["epic"] for t in tareas):
+        suyas = [t for t in tareas if t["epic"] == guia]
+        hechas = sum(t["status"] == "done" for t in suyas)
+        print(f"{guia}: {hechas}/{len(suyas)}")
+    for t in tareas:
+        if t["status"] == "in_progress":
+            print(f"En curso: {t['id']} · {t['title']}")
+
+
+def siguiente(tareas: list[dict], por_id: dict, guia: str) -> None:
+    en_curso = [t for t in tareas if t["status"] == "in_progress"]
+    if en_curso:
+        return mostrar(en_curso[0], por_id)
+    pendientes = [t for t in tareas if t["status"] == "pending" and t["epic"].startswith(guia)]
+    if not pendientes:
+        return print("No queda ninguna tarea pendiente.")
+    for t in pendientes:
+        if not faltan(t, por_id):
+            return mostrar(t, por_id)
+    salir("Ninguna se puede hacer todavía:\n" + "\n".join(
+        f"  {t['id']} espera a {', '.join(faltan(t, por_id))}" for t in pendientes))
+
+
+def empezar(tarea: dict, tareas: list[dict], por_id: dict) -> None:
+    otras = [t["id"] for t in tareas if t["status"] == "in_progress" and t is not tarea]
+    if otras:
+        salir(f"Ya hay una tarea en curso: {', '.join(otras)}. Termínala antes.")
+    if tarea["status"] == "done":
+        salir(f"{tarea['id']} ya está hecha.")
+    if faltan(tarea, por_id):
+        salir(f"{tarea['id']} espera a {', '.join(faltan(tarea, por_id))}.")
+    tarea["status"] = "in_progress"
+    guardar(tareas)
+    print(f"{tarea['id']} en curso.")
+
+
+def terminar(tarea: dict, tareas: list[dict]) -> None:
+    if tarea["status"] != "in_progress":
+        salir(f"{tarea['id']} no está en curso.")
+    bash = shutil.which("bash") or salir("Hace falta bash para ejecutar verify.")
+    for orden in dict.fromkeys([*tarea["verify"], TODOS]):
+        r = subprocess.run([bash, "-c", orden], cwd=RAIZ, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        print(f"[{'bien' if r.returncode == 0 else 'FALLA'}] {orden}")
+        if r.returncode:
+            salir((r.stdout + r.stderr)[-6000:] + f"\n{tarea['id']} sigue en curso.")
+    tarea["status"] = "done"
+    guardar(tareas)
+    print(f"{tarea['id']} hecha.")
+
+
+def main(args: list[str]) -> None:
+    tareas = json.loads(FICHERO.read_text(encoding="utf-8"))
+    por_id = {t["id"]: t for t in tareas}
+    orden, valor = (args + ["", ""])[:2]
+    if orden == "list":
+        return listar(tareas)
+    if orden == "next":
+        if valor and not any(t["epic"].startswith(valor) for t in tareas):
+            salir(f"No existe la guía {valor}.")
+        return siguiente(tareas, por_id, valor)
+    if orden not in ("show", "start", "done"):
+        salir(__doc__)
+    if valor not in por_id:
+        salir(f"No existe la tarea {valor!r}.")
+    if orden == "show":
+        mostrar(por_id[valor], por_id)
+    elif orden == "start":
+        empezar(por_id[valor], tareas, por_id)
+    else:
+        terminar(por_id[valor], tareas)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

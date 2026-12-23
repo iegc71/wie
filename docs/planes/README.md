@@ -44,6 +44,18 @@ Guías para programar las funciones que faltan. Están escritas para un modelo d
 11. Todo valor que entra en un script de shell pasa por `shlex.quote`. Todo lo que llega del servidor pasa por `limpio` antes de mostrarse.
 12. Si la guía no coincide con el código, o falta un dato, **para y pregunta**. Los números de línea son del commit `f1e2703`: si no cuadran, busca por nombre.
 
+## Con subagentes
+
+En Claude Code, `/wie-build` sigue estas reglas con dos subagentes. Acepta una guía (`/wie-build 01`), una tarea (`/wie-build E1-T3`) un número de tareas (`/wie-build 3`) o `todo`, que no para entre guías.
+
+| Quién | Hace |
+|---|---|
+| Sesión principal | Elige la tarea, cambia su estado y hace el commit (reglas 2 y 4) |
+| [`wie-programador`](../../.claude/agents/wie-programador.md) | Tests y código de una tarea |
+| [`wie-revisor`](../../.claude/agents/wie-revisor.md) | Compara los cambios con la guía y las reglas de seguridad, sin modificar nada |
+
+Va de una en una porque las tareas comparten ficheros, y para al terminar cada guía para que el usuario la pruebe. [`tarea.py`](../../.claude/skills/wie-build/tarea.py) solo marca `done` si pasan `verify` y todos los tests. Un [hook](../../.claude/hooks/solo_local.py) bloquea en los subagentes `ssh`, `wie` contra un sitio y los cambios de git.
+
 ## Qué servidores
 
 | Función | Dónde |
