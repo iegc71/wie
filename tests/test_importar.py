@@ -483,6 +483,107 @@ def test_localizar_sitio_pregunta_con_el_verbo_y_admite_un_no(monkeypatch, opcio
     assert len(remoto.llamadas) == 1
 
 
+_DOS_SITIOS = (
+    "CANDIDATE\t/var/www/uno.com/htdocs\t/var/www/uno.com/wp-config.php\t6.8\n"
+    "CANDIDATE\t/var/www/dos.com/htdocs\t/var/www/dos.com/wp-config.php\t6.8\n"
+)
+
+
+@pytest.mark.parametrize("opciones, donde", [({}, "importar"), ({"verbo": "Trabajar"}, "trabajar")])
+def test_localizar_sitio_la_lista_pregunta_con_el_verbo(monkeypatch, opciones, donde):
+    remoto = RemotoFalso([("CANDIDATE", 0, _DOS_SITIOS)])
+    preguntas = []
+    monkeypatch.setattr(im, "_preguntar", lambda texto, **k: preguntas.append(texto) or "")
+    assert im._localizar_sitio(remoto, None, False, **opciones) is None
+    que = "el dominio o la ruta" if donde == "importar" else "el número o la ruta completa"
+    assert preguntas == [f"Escribe {que} del sitio donde {donde} (vacío para salir)"]
+
+
+_SIN_DOMINIO = "CANDIDATE\t/home/u/public_html\t/home/u/public_html/wp-config.php\t6.8\n"
+_BUSQUE = "(busqué en el home, /var/www y /home)"
+_REVISA_SERVIDOR = (
+    "Comprueba que [servidor] es el correcto y que entras con un usuario que pueda leer sus sitios."
+)
+
+
+@pytest.mark.parametrize("encontrados, dominio, de_import, de_los_demas", [
+    (
+        _DOS_SITIOS, None,
+        "indica --domain con el sitio del VPS donde importar.",
+        "falta el argumento [sitio]: hay varios WordPress en el VPS: /var/www/dos.com/htdocs, "
+        "/var/www/uno.com/htdocs. Indica el dominio de aquel donde trabajar.",
+    ),
+    (
+        _DOS_SITIOS, "tres.com",
+        "indica --domain con el sitio del VPS donde importar.",
+        "'tres.com' no está entre los WordPress del VPS (encontrados: /var/www/dos.com/htdocs, "
+        "/var/www/uno.com/htdocs): revisa [sitio] o ejecuta sin --json para elegirlo de la lista.",
+    ),
+    (
+        _SIN_DOMINIO, None,
+        "indica --domain: la ruta del sitio no revela el dominio.",
+        "no se ha podido comprobar el dominio del WordPress de /home/u/public_html (su `home` está "
+        "vacío o no es válido). Comprueba que su base de datos responde o ejecuta sin --json para "
+        "confirmarlo.",
+    ),
+    (
+        "WORDOPS\n", None,
+        f"WordOps está instalado, pero no encontré ningún sitio WordPress en el VPS {_BUSQUE}. "
+        "Crea uno limpio: `sudo wo site create <dominio> --wp`.",
+        f"WordOps está instalado, pero no encontré ningún WordPress en el VPS {_BUSQUE}. "
+        f"{_REVISA_SERVIDOR}",
+    ),
+    (
+        "", None,
+        f"no encontré WordOps ni ningún WordPress en el VPS {_BUSQUE}. "
+        "Instala primero un WordPress limpio.",
+        f"no encontré ningún WordPress en el VPS {_BUSQUE}. {_REVISA_SERVIDOR}",
+    ),
+], ids=["varios", "no_esta", "sin_dominio", "wordops_vacio", "vacio"])
+def test_localizar_sitio_cada_comando_dice_que_hacer(encontrados, dominio, de_import, de_los_demas):
+    for opciones, esperado in (({}, de_import), ({"verbo": "Trabajar"}, de_los_demas)):
+        remoto = RemotoFalso([
+            ("CANDIDATE", 0, encontrados),
+            ("sudo_owner=", 0, "WIE\towner\tu\nWIE\tme\tu\n"),
+            ("prefix_line", 0, "WIE\twpbin\t/usr/bin/wp\nWIE\ttar_gzip\tyes\n"
+                               "WIE\troot_writable\tyes\nWIE\tconfig_writable\tyes\n"),
+        ])
+        with pytest.raises(im._ImportarError) as error:
+            im._localizar_sitio(remoto, dominio, True, **opciones)
+        assert str(error.value) == esperado
+
+
+_CLONADOS = (
+    "CANDIDATE\t/home/u/ejemplo.com\t/home/u/ejemplo.com/wp-config.php\t6.8\n"
+    "CANDIDATE\t/var/www/ejemplo.com/htdocs\t/var/www/ejemplo.com/wp-config.php\t6.8\n"
+)
+
+
+@pytest.mark.parametrize("encontrados, dominio, respuestas_dadas, preguntas_hechas", [
+    # Coincidencia parcial de la ruta: import la acepta sin preguntar.
+    (_DOS_SITIOS, "no.com", [], 0),
+    # Elegido otro sitio, import conserva el dominio escrito (es el que se migra).
+    (_DOS_SITIOS, "nuevo.com", ["uno.com"], 1),
+    (_SIN_DOMINIO, "nuevo.com", ["s"], 1),
+    (_CLONADOS, "ejemplo.com", [], 0),
+])
+def test_import_conserva_el_dominio_escrito(monkeypatch, encontrados, dominio, respuestas_dadas,
+                                            preguntas_hechas):
+    remoto = RemotoFalso([
+        ("CANDIDATE", 0, encontrados),
+        ("sudo_owner=", 0, "WIE\towner\tu\nWIE\tme\tu\n"),
+        ("prefix_line", 0, "WIE\twpbin\t/usr/bin/wp\nWIE\thome\thttps://origen.com\n"),
+    ])
+    preguntas = []
+    monkeypatch.setattr(
+        im, "_preguntar", lambda texto, **k: preguntas.append(texto) or respuestas_dadas.pop(0)
+    )
+    assert im._localizar_sitio(remoto, dominio, False, exigir_escritura=False)[0] == dominio
+    assert len(preguntas) == preguntas_hechas
+    if encontrados == _SIN_DOMINIO:
+        assert "¿Importar en «/home/u/public_html»?" in preguntas[0]
+
+
 def test_reemplazar_url_en_ensayo_no_cambia_nada():
     remoto = RemotoFalso([("search-replace", 0, "3\n")])
     pares = im._pares_url("origen.com", "destino.com")

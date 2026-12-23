@@ -638,8 +638,17 @@ class _Remoto:
                 raise _ImportarError(f"falló al {accion} en el VPS ({_detalle(r)}).")
 
 
-def _conectar(servidor: str, ssh_opts: list[str], identity: Path | None, port: int | None) -> None:
-    """Abre la conexión maestra (aquí SSH pide la passphrase, con el terminal libre)."""
+def _conectar(
+    servidor: str,
+    ssh_opts: list[str],
+    identity: Path | None,
+    port: int | None,
+    reintentar: bool = True,
+) -> None:
+    """Abre la conexión maestra (aquí SSH pide la passphrase, con el terminal libre).
+
+    Con `reintentar=False` no pregunta nada si falla.
+    """
     comando = ["ssh", *ssh_opts, "--", servidor, ":"]
     while True:
         try:
@@ -651,7 +660,7 @@ def _conectar(servidor: str, ssh_opts: list[str], identity: Path | None, port: i
             raise _ImportarError("no se encontró el comando 'ssh'. Instala OpenSSH.") from None
         if r.returncode == 0:
             return
-        if _ask_retry("¿Reintentar la conexión? [s/n]"):
+        if reintentar and _ask_retry("¿Reintentar la conexión? [s/n]"):
             continue
         manual = "ssh"
         if identity is not None:
@@ -737,6 +746,27 @@ def _carpeta_respaldos(root: str, cfg: str, home_dir: str, domain: str, fecha: s
     return destino
 
 
+def _dominio_de(candidato) -> str | None:
+    """El dominio que revela la ruta del sitio, solo si es válido."""
+    dominio = (candidato["domain"] or "").lower()
+    return dominio if _DOMINIO_RE.match(dominio) else None
+
+
+def _sitios_de(dominio: str, candidatos) -> list[dict]:
+    """Los sitios cuya ruta revela ese dominio: con varios, el dominio no elige."""
+    return [c for c in candidatos if _dominio_de(c) == dominio.lower()]
+
+
+def _dominio_de_url(url: str) -> str | None:
+    """Host de una URL sin `www.`, puerto ni mayúsculas; None si no es un dominio."""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:
+        return None
+    host = host.removeprefix("www.")
+    return host if _DOMINIO_RE.match(host) else None
+
+
 def _elegir_sitio(candidatos, dominio: str | None, verbo: str = "Importar"):
     """Sitio del VPS: por dominio, o eligiéndolo de la lista."""
     if dominio:
@@ -778,6 +808,48 @@ def _elegir_sitio(candidatos, dominio: str | None, verbo: str = "Importar"):
         texto = sugerencia["domain"] or sugerencia["path"]
         if _si(f'Ese nombre no aparece en la lista, tal vez quisiste decir "{texto}" [s/n]'):
             return sugerencia
+
+
+def _elegir_sitio_a_abrir(candidatos, dominio: str | None, verbo: str):
+    """Sitio que se va a abrir. Sin preguntar, solo por el dominio de una única ruta.
+
+    La lista se contesta con su número o la ruta entera: un dominio, una carpeta
+    o una parte de ellos pueden ser de varios sitios.
+    """
+    if dominio:
+        con_ese = _sitios_de(dominio, candidatos)
+        if len(con_ese) == 1:
+            return con_ese[0]
+    if len(candidatos) == 1:
+        unico = candidatos[0]
+        nombre = _dominio_de(unico) or dominio or unico["path"]
+        if _si(f"Encontré un WordPress en {unico['path']}. ¿{verbo} en «{nombre}»? [s/n]"):
+            return unico
+        return None
+    _texto_echo("WordPress encontrados en el VPS:")
+    for i, c in enumerate(candidatos, 1):
+        _secundario_echo(
+            f"  {i}. {_dominio_de(c) or '(sin dominio en la ruta)'}  {c['path']}  "
+            f"{c['wordpress_version'] or '?'}"
+        )
+    while True:
+        try:
+            respuesta = _preguntar(
+                f"Escribe el número o la ruta completa del sitio donde {verbo.lower()} "
+                "(vacío para salir)",
+                default="",
+                show_default=False,
+            ).strip()
+        except typer.Abort:
+            return None
+        if not respuesta:
+            return None
+        if respuesta.isdecimal() and 1 <= int(respuesta) <= len(candidatos):
+            return candidatos[int(respuesta) - 1]
+        for c in candidatos:
+            if c["path"] == respuesta:
+                return c
+        _aviso_echo("Escribe el número de la lista o la ruta completa.")
 
 
 def _pedir_prefijo(prefijo_respaldo: str) -> str:
@@ -1509,79 +1581,8 @@ def importar_command(
         _close_control_master(control_path, servidor)
 
 
-def _localizar_sitio(
-    remoto: _Remoto,
-    dominio: str | None,
-    as_json: bool,
-    exigir_escritura: bool = True,
-    verbo: str = "Importar",
-) -> tuple[str, dict, dict] | None:
-    """Busca el WordPress en el VPS y deja `remoto` listo para actuar sobre él.
-
-    Devuelve (dominio, permisos, información), o None si el usuario no elige
-    ninguno. Con `exigir_escritura=False` no pide `tar` ni permisos de escritura.
-    """
-    if not as_json:
-        _secundario_echo("Buscando WordPress en el VPS...")
-    with _make_progress() as progress:
-        progress.add_task("Buscando WordPress", total=None)
-        r = remoto.run(_DESCUBRIR_SCRIPT, como_dueno=False, sitio=False, timeout=300)
-        candidatos = _parse_exportar_candidates(r.stdout)
-        wordops = "WORDOPS" in r.stdout.splitlines()
-        if not candidatos:
-            # Sin permisos de lectura en /var/www: se reintenta con sudo si lo hay.
-            r = remoto.run(
-                f"sudo -n sh -c {shlex.quote(_DESCUBRIR_SCRIPT)} 2>/dev/null",
-                como_dueno=False,
-                sitio=False,
-                timeout=300,
-            )
-            candidatos = _parse_exportar_candidates(r.stdout)
-            wordops = wordops or "WORDOPS" in r.stdout.splitlines()
-    if not candidatos:
-        if wordops:
-            raise _ImportarError(
-                "WordOps está instalado, pero no encontré ningún sitio WordPress en el VPS "
-                "(busqué en el home, /var/www y /home). Crea uno limpio: "
-                "`sudo wo site create <dominio> --wp`."
-            )
-        raise _ImportarError(
-            "no encontré WordOps ni ningún WordPress en el VPS (busqué en el home, "
-            "/var/www y /home). Instala primero un WordPress limpio."
-        )
-    if wordops and not as_json:
-        _secundario_echo("WordOps detectado en el VPS (sitios en /var/www).")
-    if as_json:
-        if dominio:
-            elegido = _exact_candidate(dominio, candidatos)
-        else:
-            elegido = candidatos[0] if len(candidatos) == 1 else None
-        if elegido is None:
-            raise _ImportarError("indica --domain con el sitio del VPS donde importar.")
-    else:
-        elegido = _elegir_sitio(candidatos, dominio, verbo)
-        if elegido is None:
-            return None
-    remoto.root = elegido["path"] or ""
-    remoto.cfg = elegido["wp_config_path"] or ""
-
-    if not dominio:
-        propuesto = (elegido["domain"] or "").lower()
-        if as_json:
-            dominio = propuesto
-        while not dominio or not _DOMINIO_RE.match(dominio):
-            if as_json:
-                raise _ImportarError("indica --domain: la ruta del sitio no revela el dominio.")
-            try:
-                dominio = _preguntar(
-                    f"Dominio del sitio [{propuesto}]" if propuesto else "Dominio del sitio",
-                    default=propuesto, show_default=False,
-                ).strip().lower()
-            except typer.Abort:
-                return None
-            if not _DOMINIO_RE.match(dominio):
-                _error_echo("Error: escribe un dominio válido, p. ej. ejemplo.com.")
-
+def _leer_sitio(remoto: _Remoto) -> tuple[dict, dict]:
+    """Permisos y estado del WordPress de `remoto.root`; deja `remoto` listo para actuar."""
     permisos = _parse_claves(
         remoto.ok(f"R={shlex.quote(remoto.root)}\n" + _PERMISOS_SCRIPT, "comprobar los permisos",
                   como_dueno=False, sitio=False)
@@ -1606,6 +1607,194 @@ def _localizar_sitio(
             "no hay WP-CLI en el VPS. Instálalo (https://wp-cli.org) o usa WordOps, que lo trae."
         )
     remoto.wpbin = info["wpbin"]
+    return permisos, info
+
+
+def _buscar_por_home(remoto: _Remoto, dominio: str, sin_dominio, candidatos) -> dict:
+    """El único sitio sin dominio en la ruta cuyo `home` es `dominio`."""
+    encontrados = []
+    for c in sin_dominio:
+        remoto.root, remoto.cfg = c["path"] or "", c["wp_config_path"] or ""
+        try:
+            _, info = _leer_sitio(remoto)
+        except _ImportarError:
+            continue  # sin poder leerlo no se sabe de qué dominio es
+        if _dominio_de_url(info.get("home", "")) == dominio.removeprefix("www."):
+            encontrados.append(c)
+    if len(encontrados) == 1:
+        return encontrados[0]
+    if encontrados:
+        rutas = ", ".join(c["path"] for c in encontrados)
+        raise _ImportarError(
+            f"varios WordPress tienen «{dominio}» como `home`: {rutas}. "
+            "Ejecuta sin --json para elegir uno."
+        )
+    rutas = ", ".join(c["path"] for c in candidatos)
+    raise _ImportarError(
+        f"ningún WordPress del VPS es «{dominio}» ni por su ruta ni por su `home` (hay: {rutas}). "
+        "Revisa [sitio] o ejecuta sin --json para elegirlo de la lista."
+    )
+
+
+def _dominio_por_home(
+    dominio: str | None, home: str, ruta: str, *, as_json: bool, escribe: bool, verbo: str
+) -> str | None:
+    """Dominio de un sitio cuya ruta no lo revela: manda el `home` de WordPress.
+
+    Devuelve None si el usuario no lo confirma. Del `home` solo se muestra el
+    host: la URL puede llevar una clave.
+    """
+    real = _dominio_de_url(home)
+    if real:
+        if not dominio or dominio.removeprefix("www.") == real:
+            return real
+        mensaje = f"pediste «{dominio}», pero el `home` del WordPress de {ruta} es «{real}»."
+        if as_json or escribe:
+            raise _ImportarError(f"{mensaje} Revisa [sitio].")
+        _aviso_echo(f"Aviso: {mensaje} Sigo con «{real}».", err=True)
+        return real
+    if as_json:
+        raise _ImportarError(
+            f"no se ha podido comprobar el dominio del WordPress de {ruta} (su `home` está vacío "
+            "o no es válido). Comprueba que su base de datos responde o ejecuta sin --json para "
+            "confirmarlo."
+        )
+    if dominio:
+        confirmado = _si(
+            f"No se ha podido comprobar el dominio del WordPress de {ruta}. "
+            f"¿{verbo} en él como «{dominio}»? [s/n]"
+        )
+        return dominio if confirmado else None
+    while True:
+        try:
+            dominio = _preguntar(
+                f"Dominio del sitio en {ruta} (no se ha podido comprobar)",
+                default="", show_default=False,
+            ).strip().lower()
+        except typer.Abort:
+            return None
+        if not dominio:
+            return None
+        if _DOMINIO_RE.match(dominio):
+            return dominio
+        _error_echo("Error: escribe un dominio válido, p. ej. ejemplo.com.")
+
+
+def _localizar_sitio(
+    remoto: _Remoto,
+    dominio: str | None,
+    as_json: bool,
+    exigir_escritura: bool = True,
+    verbo: str = "Importar",
+) -> tuple[str, dict, dict] | None:
+    """Busca el WordPress en el VPS y deja `remoto` listo para actuar sobre él.
+
+    Devuelve (dominio, permisos, información), o None si el usuario no elige
+    ninguno. Con `exigir_escritura=False` no pide `tar` ni permisos de escritura.
+    Los errores hablan de `--domain` si el verbo es «Importar»; si no, de los
+    argumentos `[servidor] [sitio]`, y el dominio devuelto es el del sitio abierto:
+    el que revela la ruta o, si no lo revela, el de su `home`.
+    """
+    importando = verbo == "Importar"
+    if not as_json:
+        _secundario_echo("Buscando WordPress en el VPS...")
+    with _make_progress() as progress:
+        progress.add_task("Buscando WordPress", total=None)
+        r = remoto.run(_DESCUBRIR_SCRIPT, como_dueno=False, sitio=False, timeout=300)
+        candidatos = _parse_exportar_candidates(r.stdout)
+        wordops = "WORDOPS" in r.stdout.splitlines()
+        if not candidatos:
+            # Sin permisos de lectura en /var/www: se reintenta con sudo si lo hay.
+            r = remoto.run(
+                f"sudo -n sh -c {shlex.quote(_DESCUBRIR_SCRIPT)} 2>/dev/null",
+                como_dueno=False,
+                sitio=False,
+                timeout=300,
+            )
+            candidatos = _parse_exportar_candidates(r.stdout)
+            wordops = wordops or "WORDOPS" in r.stdout.splitlines()
+    if not candidatos:
+        if not importando:
+            encontrado = "WordOps está instalado, pero no" if wordops else "no"
+            raise _ImportarError(
+                f"{encontrado} encontré ningún WordPress en el VPS (busqué en el home, /var/www "
+                "y /home). Comprueba que [servidor] es el correcto y que entras con un usuario "
+                "que pueda leer sus sitios."
+            )
+        if wordops:
+            raise _ImportarError(
+                "WordOps está instalado, pero no encontré ningún sitio WordPress en el VPS "
+                "(busqué en el home, /var/www y /home). Crea uno limpio: "
+                "`sudo wo site create <dominio> --wp`."
+            )
+        raise _ImportarError(
+            "no encontré WordOps ni ningún WordPress en el VPS (busqué en el home, "
+            "/var/www y /home). Instala primero un WordPress limpio."
+        )
+    if wordops and not as_json:
+        _secundario_echo("WordOps detectado en el VPS (sitios en /var/www).")
+    if as_json:
+        if not dominio:
+            elegido = candidatos[0] if len(candidatos) == 1 else None
+        elif importando:
+            elegido = _exact_candidate(dominio, candidatos)
+        else:
+            con_ese = _sitios_de(dominio, candidatos)
+            if len(con_ese) > 1:
+                rutas = ", ".join(c["path"] for c in con_ese)
+                raise _ImportarError(
+                    f"hay varios WordPress de «{dominio}»: {rutas}. "
+                    "Ejecuta sin --json para elegir uno."
+                )
+            elegido = con_ese[0] if con_ese else None
+            sin_dominio = [c for c in candidatos if not _dominio_de(c)]
+            if elegido is None and sin_dominio:
+                # Con un solo sitio, su `home` se comprueba después.
+                elegido = (
+                    candidatos[0] if len(candidatos) == 1
+                    else _buscar_por_home(remoto, dominio, sin_dominio, candidatos)
+                )
+        if elegido is None:
+            if importando:
+                raise _ImportarError("indica --domain con el sitio del VPS donde importar.")
+            rutas = ", ".join(c["path"] for c in candidatos)
+            if dominio:
+                raise _ImportarError(
+                    f"'{dominio}' no está entre los WordPress del VPS (encontrados: {rutas}): "
+                    "revisa [sitio] o ejecuta sin --json para elegirlo de la lista."
+                )
+            raise _ImportarError(
+                f"falta el argumento [sitio]: hay varios WordPress en el VPS: {rutas}. "
+                f"Indica el dominio de aquel donde {verbo.lower()}."
+            )
+    else:
+        elegir = _elegir_sitio if importando else _elegir_sitio_a_abrir
+        elegido = elegir(candidatos, dominio, verbo)
+        if elegido is None:
+            return None
+    remoto.root = elegido["path"] or ""
+    remoto.cfg = elegido["wp_config_path"] or ""
+    revelado = None if importando else _dominio_de(elegido)
+    dominio = revelado or dominio  # manda el del sitio abierto, no el escrito
+
+    if importando and not dominio:
+        propuesto = (elegido["domain"] or "").lower()
+        if as_json:
+            dominio = propuesto
+        while not dominio or not _DOMINIO_RE.match(dominio):
+            if as_json:
+                raise _ImportarError("indica --domain: la ruta del sitio no revela el dominio.")
+            try:
+                dominio = _preguntar(
+                    f"Dominio del sitio [{propuesto}]" if propuesto else "Dominio del sitio",
+                    default=propuesto, show_default=False,
+                ).strip().lower()
+            except typer.Abort:
+                return None
+            if not _DOMINIO_RE.match(dominio):
+                _error_echo("Error: escribe un dominio válido, p. ej. ejemplo.com.")
+
+    permisos, info = _leer_sitio(remoto)
     if exigir_escritura and info.get("tar_gzip") != "yes":
         raise _ImportarError("faltan tar o gzip en el VPS.")
     if exigir_escritura and (
@@ -1614,6 +1803,13 @@ def _localizar_sitio(
         raise _ImportarError(
             f"como '{remoto.owner}' no se puede escribir en la raíz del sitio o en wp-config.php."
         )
+    if not importando and not revelado:
+        dominio = _dominio_por_home(
+            dominio, info.get("home", ""), remoto.root,
+            as_json=as_json, escribe=exigir_escritura, verbo=verbo,
+        )
+        if dominio is None:
+            return None
     return dominio, permisos, info
 
 
