@@ -260,6 +260,7 @@ def _escanear_sql(zf: zipfile.ZipFile, info: zipfile.ZipInfo, prefix: str, aviso
     site_url: str | None = None
     total = 0
     ultima = b""
+    en_opciones = False  # mariadb-dump 11 reparte las filas del INSERT en varias líneas
     insert_options = b"INSERT INTO `" + prefix.encode() + b"options`"
     with zf.open(info) as raw:
         fuente = _Contador(raw, aviso)
@@ -270,7 +271,8 @@ def _escanear_sql(zf: zipfile.ZipFile, info: zipfile.ZipInfo, prefix: str, aviso
                 m = _CREATE_RE.match(linea)
                 if m:
                     tablas.append(m.group(1).replace(b"``", b"`").decode("utf-8", "replace"))
-            elif site_url is None and linea.startswith(insert_options):
+            elif site_url is None and (en_opciones or linea.startswith(insert_options)):
+                en_opciones = not linea.rstrip().endswith(b";")
                 m = _SITEURL_RE.search(linea)
                 if m:
                     site_url = re.sub(rb"\\(.)", rb"\1", m.group(1)).decode("utf-8", "replace")

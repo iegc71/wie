@@ -431,3 +431,26 @@ def test_sin_wordpress_con_wordops():
 def test_sin_wordpress_ni_wordops():
     with pytest.raises(im._ImportarError, match="no encontré WordOps ni"):
         im._preparar_plan(_RemotoFalso([]), "u@vps", None, None, True)
+
+
+def test_url_del_sitio_en_volcados_con_una_fila_por_linea(tmp_path):
+    """mariadb-dump 11 pone cada fila del INSERT en su propia línea."""
+    sql = (
+        b"-- MariaDB dump\n"
+        b"CREATE TABLE `wp_options` (`option_id` bigint);\n"
+        b"INSERT INTO `wp_options` VALUES\n"
+        b"(1,'cron','a;b','yes'),\n"
+        b"(2,'siteurl','https://origen.com','yes'),\n"
+        b"(3,'home','https://origen.com','yes');\n"
+        b"-- Dump completed on 2026-12-21\n"
+    )
+    assert im._verificar_respaldo(_zip(tmp_path, sql=sql)).site_url == "https://origen.com"
+
+
+def test_url_del_sitio_no_se_toma_de_otra_tabla(tmp_path):
+    sql = SQL.replace(
+        b"INSERT INTO `wp_options` VALUES (1,'siteurl','https://origen.com','yes'),(2,'home','https://origen.com','yes');\n",
+        b"INSERT INTO `wp_options` VALUES\n(1,'x','y','yes');\n"
+        b"INSERT INTO `wp_posts` VALUES\n(9,'siteurl','https://otra.com','yes');\n",
+    )
+    assert im._verificar_respaldo(_zip(tmp_path, sql=sql)).site_url is None
