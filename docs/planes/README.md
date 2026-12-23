@@ -65,6 +65,10 @@ Completan las guías. Si una guía dice otra cosa, manda esto.
   - Si se entra como root, lo del sitio se ejecuta como su dueño con `runuser`; no hace falta `chown`.
   - Si el dueño del sitio es root, `Copia` se niega.
 - **Volcados:** valen si `db export` sale con 0 y la última línea **empieza** por `-- Dump completed`.
+- **Fotos (`wie/snapshot.py`).** `antes = tomar(s)` y, tras el cambio, `comparar(antes, tomar(s, [p.url for p in antes.paginas]))`:
+  - La de antes lanza `WieError` si no termina: tómala antes de tocar nada. La de después nunca lanza.
+  - Una página que antes no daba 2xx ni 3xx no se compara. Si la portada no se ve, `tomar` avisa por stderr.
+  - `Pagina.via` dice si respondió este servidor o solo se llegó por DNS; pasar a DNS es un empeoramiento.
 - **Importaciones:** cada módulo nuevo y cada fichero de tests debe poder cargarse el primero. Importa el módulo (`from wie import salva`), no sus nombres, cuando haya un ciclo.
 
 ## Con subagentes
