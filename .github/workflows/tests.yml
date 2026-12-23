@@ -1,0 +1,58 @@
+name: tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Instalar
+        run: |
+          uv venv --python ${{ matrix.python }}
+          uv pip install -e ".[dev]"
+      - name: Tests
+        run: uv run --no-project pytest -q -rs
+      - name: El comando arranca (salida redirigida)
+        shell: bash
+        run: |
+          uv run --no-project wie --version
+          uv run --no-project wie help > ayuda.txt
+          uv run --no-project wie salva --help > salva.txt
+      - name: Llavero real de Windows y macOS
+        if: runner.os != 'Linux'
+        env:
+          WIE_PROBAR_LLAVERO: "1"
+        run: uv run --no-project pytest -q tests/test_plataforma.py -k llavero_real
+      - name: Llavero real de Linux
+        if: runner.os == 'Linux'
+        env:
+          WIE_PROBAR_LLAVERO: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gnome-keyring libsecret-tools dbus-x11
+          dbus-run-session -- bash -c 'echo ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && uv run --no-project pytest -q tests/test_plataforma.py -k llavero_real'
+
+  linux-real:
+    name: Linux de punta a punta (salva, exportar, importar)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Probar contra este mismo Linux por SSH
+        run: bash tests/e2e/linux.sh
