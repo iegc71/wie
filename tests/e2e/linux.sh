@@ -74,6 +74,8 @@ for sitio in prueba destino; do
   sudo chown -R www-data:www-data "/var/www/$sitio.test/htdocs" "/var/www/$sitio.test/wp-config.php"
 done
 ORIGEN="$HOME/domains/origen.test/public_html"
+ls -ld "$HOME" "$HOME"/domains 2>&1 || true
+mkdir -p "$ORIGEN"
 crear_sitio "$ORIGEN" origen "http://origen.test" orig_
 wp post create --path="$ORIGEN" --post_title="Entrada que debe viajar" --post_status=publish --quiet
 mkdir -p "$ORIGEN/wp-content/uploads"
