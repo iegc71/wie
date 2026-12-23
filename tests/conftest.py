@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 
@@ -8,6 +10,8 @@ def carpeta_personal_aislada(monkeypatch, tmp_path):
     Los tests pasan `HOME`; Windows mira `USERPROFILE`, así que sin esto
     escribían en las Descargas de verdad.
     """
+    if os.environ.get("WIE_PROBAR_LLAVERO"):
+        return  # el llavero real está en la carpeta personal real
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)

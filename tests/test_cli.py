@@ -2,10 +2,12 @@ import gzip
 import io
 import json
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 import wie.cli as cli
@@ -915,6 +917,7 @@ def test_stream_interrumpido_termina_el_hijo(monkeypatch, tmp_path):
     assert proc.terminated
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="en Windows chmod no impide escribir")
 def test_exportar_error_al_escribir_borra_el_parcial(monkeypatch, tmp_path):
     destino = tmp_path / "ro"
     destino.mkdir()
