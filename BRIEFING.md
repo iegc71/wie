@@ -368,16 +368,19 @@ Destino en el MVP: un sitio de Local en el Mac. Más adelante: el VPS por SSH, s
 4. Exclusiones configurables: cachés (`wp-content/cache`), backups de otros plugins, logs grandes, `node_modules`.
 
 ### 20.3 Uso previsto
+
+> Decidido el 2026-12-23 (ver `docs/caso-01.md`, «Diseño de `wie salva`»): el comando es `wie salva`; la retención es en cascada, 7 diarias, 4 semanales y 4 mensuales; la ubicación predeterminada en el VPS es `/var/www/wie-salvas/` o un volumen aparte; las puntuales caducan a los 4 meses. La réplica en Backblaze B2 y las aplicaciones en Docker quedan para una fase posterior.
+
 ```
-wie backup now revival --tag antes-de-migrar             # backup puntual
-wie backup schedule revival --daily 7 --weekly 4 --monthly 6 --at 03:00
-wie backup list revival                                  # snapshots, tamaño y etiquetas
-wie backup restore revival <snapshot> --into "revival-local" --apply   # restaurar (reutiliza wie import)
-wie backup prune revival                                 # aplica la retención y libera espacio
-wie backup check revival                                 # verifica integridad
+wie salva programar usuario@vps        # elegir sitios, ubicación y hora
+wie salva ahora usuario@vps [sitio]    # salva en el momento
+wie salva lista usuario@vps [sitio]    # fechas, tipo, tamaño y caducidad
+wie salva probar usuario@vps [sitio]   # restaura en temporales y comprueba
+wie salva restaurar usuario@vps [sitio]
+wie salva estado usuario@vps
+wie salva quitar usuario@vps sitio
 ```
-- Los **backups puntuales** se etiquetan y, por defecto, **no los borra la retención automática** (se pueden marcar con caducidad).
-- Antes de cualquier operación destructiva de `wie` (`rebuild --apply`, `import --apply`, `malware quarantine --apply`) se hace un backup puntual automático.
+- Antes de cualquier restauración se hace una salva puntual automática.
 
 ### 20.4 Dónde se ejecuta
 - **Sitios de Local en el Mac:** programado con `launchd` (el equivalente de cron en macOS). Si el Mac está apagado, se ejecuta al encender.
@@ -389,7 +392,7 @@ wie backup check revival                                 # verifica integridad
 - **`--dest <ruta>` opcional.** Si se indica, se usa esa ruta (carpeta local, disco externo, `sftp:…` o `b2:…`).
 - **Si no se indica**, se usa una carpeta por defecto **fuera de WordPress y fuera de la carpeta del sitio**:
   - Mac: `~/WIE-Backups/<sitio>/` (fuera de `~/Local Sites/`, para que borrar o reconstruir un sitio nunca borre sus backups).
-  - VPS: `/var/backups/wie/<sitio>/`, con permisos solo para el usuario de `wie`, nunca dentro de la raíz web.
+  - VPS: un volumen aparte si lo hay; si no, `/var/www/wie-salvas/<sitio>/`, solo para root y nunca dentro de una raíz web.
   - `wie` comprueba que el destino no está dentro de la ruta de WordPress ni es accesible por web, y se niega si lo está.
 - **Destino remoto preferido: Backblaze B2.** restic lo soporta de forma nativa (`b2:bucket:/ruta`) y también por su API compatible con S3.
   - Configuración: `wie backup remote add revival --b2 bucket/ruta`, que pide el *keyID* y la *applicationKey* y los guarda en el Llavero de macOS (o en un fichero de entorno con permisos 600 en el VPS).

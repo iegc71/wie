@@ -45,6 +45,7 @@ Nunca se anotan aquí contraseñas, salts, claves ni datos personales.
 | Obtener el respaldo por SSH y descargarlo en zip | `wie exportar` | No (la BD sale por stdout; el zip se arma en el Mac) | Creado: descubrimiento, selección con sugerencia y descarga por piezas con zip final en la ubicación elegida (defecto: Descargas). Falta la primera prueba real |
 | Importar el respaldo en un VPS con WordPress limpio: respaldar lo inicial, sustituir `wp-content` y la BD, prefijo, URLs y DNS | `wie importar` | Sí, tras una confirmación | Creado (ver «Diseño de `wie importar`» y su «Estado»), con tests; falta la primera importación real |
 | Comprobar si el dominio apunta a la IP del VPS y explicar registro A o nameservers | `wie importar` (paso final) y luego `wie check-dns` | No | Creado en `wie importar`; `wie check-dns` pendiente |
+| Salva diaria de los sitios del VPS, con 7/4/4, y restauración por fecha con salva puntual previa | `wie salva` | Sí, tras una confirmación | Creado, con tests; sin instalar en el VPS |
 
 ## Diseño de `wie exportar` (respaldo por SSH, sin escribir en el origen)
 
@@ -262,3 +263,36 @@ Aprendido:
 ### Caso real: comprobado en el VPS (solo lectura, `--json`)
 
 WordPress 7.2 limpio en `/var/www/codelisto.com/htdocs` (WordOps, `www-data` por sudo), Redis activo y 46 GB libres. El respaldo pasa la verificación: 897 tablas, 52.634 ficheros y prefijo `codeli_`. El dominio es el mismo, así que no hay que cambiar URL. Falta lanzar la importación.
+
+## Diseño de `wie salva` (salvas programadas en el VPS)
+
+Pedido (2026-12-23): salva diaria de los sitios que se elijan, como máximo 7 diarias, 4 semanales y 4 mensuales, cada sitio por separado; restaurar por fecha haciendo antes una salva puntual, que caduca a los 4 meses.
+
+### Decisiones
+
+| Tema | Decisión | Motivo |
+|---|---|---|
+| Incrementales | restic 0.20.0 (binario oficial con SHA-256 fijada) | Cada salva se restaura completa aunque se borren otras; el de Ubuntu (0.12.1) no comprime |
+| Retención | Cascada propia 7 + 4 + 4, y `forget` por ID | La política de restic solapa los niveles: 11-13 salvas y 60-92 días, frente a 15 y 92-133 |
+| Repetir comandos | Una sola cuenta por sitio, por fechas | La serie continúa, nunca se reinicia ni suma otras 7 |
+| Ubicación | Volumen aparte si lo hay; si no, `/var/www/wie-salvas/` | Fuera de `htdocs` y de la carpeta del sitio |
+| Lista de sitios | La búsqueda de `importar`, con sudo | Sirve con y sin WordOps; `wo site list` no dice cuáles son WordPress |
+| Alcance | Solo WordPress; Docker y Backblaze B2, después | |
+
+### Qué hace
+
+- `wie/servidor/wie_salva.py` se instala en `/usr/local/sbin/wie-salva` y corre como root, con un temporizador de systemd. `wie/salva.py` pregunta, instala y lo llama por SSH.
+- Cada salva lleva `htdocs`, `wp-config.php`, `conf/`, el volcado SQL sin comprimir y un manifiesto. No lleva `updraft/`, `cache/`, `et-cache/`, `debug.log` ni `.maintenance`.
+- Restaurar: extrae junto al sitio con la web en marcha, pide confirmación, pone mantenimiento, hace la salva puntual, importa la BD, intercambia `htdocs`, vacía cachés y comprueba. Si algo falla, vuelve atrás. El `wp-config.php` actual se queda; solo cambia el prefijo si hace falta.
+- La clave de cifrado está en `/etc/wie/salvas.key` y en el Llavero del Mac.
+
+### Estado (2026-12-23): programado; sin instalar en el VPS
+
+Pruebas de punta a punta en local (WordPress, MySQL y restic reales, VPS simulado): 42 salvas con fechas simuladas quedan en 7 diarias, 4 semanales y 1 mensual; restaurar devuelve los mismos ficheros y tablas; fallos forzados al importar, al intercambiar y al comprobar vuelven atrás; una muerte brusca a mitad se arregla con `wie salva recuperar`; la clave se recupera del Llavero.
+
+Medido: la primera salva de un sitio de 71 MB ocupa 28 MB, y la segunda, sin cambios, 23 KB.
+
+En el VPS real, solo lectura: `programar --json` ofrece `codelisto.com` (WordPress 7.2) y `opinado.com` (6.9.12), deja fuera las cuatro aplicaciones en Docker y recomienda `/mnt/data`; `mariadb-dump` con las opciones elegidas termina bien en los dos.
+
+Falta: instalar en el VPS, hacer la primera salva y `probar` los dos sitios.
+
