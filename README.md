@@ -386,3 +386,7 @@ Documentación del proyecto:
 | [BRIEFING.md](BRIEFING.md) | Briefing completo: contexto, alcance, decisiones y hoja de ruta (§24). |
 | [docs/caso-01.md](docs/caso-01.md) | Caso real en curso (migración a VPS con WordOps) paso a paso, con su «Lista para el CLI». |
 | [AGENTS.md](AGENTS.md) | Reglas para asistentes de IA que trabajen en este repo. |
+
+## Licencia
+
+[MIT](LICENSE). Puedes usarlo, modificarlo y redistribuirlo; se entrega sin garantía.

@@ -319,3 +319,6 @@ Sin probar: Windows nativo contra un servidor real.
 
 La salva programada en el VPS está en marcha para `codelisto.com` (primera salva comprobada en `/mnt/data/wie-salvas`); falta añadir `opinado.com` y ejecutar `probar`.
 
+## Licencia (2026-12-23)
+
+El repositorio es público y queda bajo licencia MIT (`LICENSE`). Cierra la pregunta 2 de `BRIEFING.md` §15.

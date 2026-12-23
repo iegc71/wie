@@ -250,7 +250,7 @@ Copiar esto en `AGENTS.md` (y enlazarlo desde `CLAUDE.md` u otros ficheros de in
 ## 15. Decisiones pendientes
 
 1. Nombre definitivo del CLI y del repositorio.
-2. ¿Licencia abierta o repositorio privado?
+2. ¿Licencia abierta o repositorio privado? Decidido (2026-12-23): repositorio público con licencia MIT.
 3. ¿Se automatiza la creación del sitio destino en Local o se crea a mano?
 4. Lista de URLs para validar: ¿manual, desde el sitemap o ambas?
 5. Cómo tratar plugins premium en la reconstrucción.
