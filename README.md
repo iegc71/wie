@@ -19,6 +19,7 @@ Comandos que ya funcionan:
 | `wie help` | Lista los comandos con descripción y ejemplos. |
 | `wie como-migrar` | Explica, paso a paso, cómo preparar a mano el respaldo (wp-config.php + wp-content + base de datos) y cómo juntarlo en un zip. |
 | `wie exportar <servidor>` | Descubre por SSH los WordPress de un servidor, eliges uno y descarga su respaldo en un zip con el nombre del sitio. |
+| `wie salva <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
 | `wie importar <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 
 Pendiente (en planificación, ver BRIEFING.md): `wie scan`, `wie malware scan`
@@ -166,6 +167,46 @@ quieres borrarlos ya.
 
 Con `--json` solo comprueba y devuelve el plan: nunca cambia nada.
 
+## `wie salva`
+
+Salva a diario los sitios WordPress que elijas en un VPS y permite volver a una
+fecha. El trabajo lo hace un programa que se instala en el VPS, así que tu Mac
+no tiene que estar encendido.
+
+```bash
+wie salva programar usuario@IP -i ~/.ssh/mi-clave   # elegir sitios, ubicación y hora
+wie salva lista usuario@IP                          # fechas disponibles
+wie salva probar usuario@IP                         # comprueba que se pueden restaurar
+wie salva restaurar usuario@IP ejemplo.com          # volver a una fecha
+wie salva estado usuario@IP                         # última salva, errores y espacio
+wie salva ahora usuario@IP ejemplo.com              # salva en el momento
+wie salva quitar usuario@IP ejemplo.com             # dejar de salvar un sitio
+wie salva recuperar usuario@IP ejemplo.com          # si una restauración se quedó a medias
+```
+
+Necesita en el VPS: `sudo` sin contraseña (o root), WP-CLI, Python 3.10+,
+MariaDB o MySQL con acceso de root por socket y systemd.
+
+- **Qué se conserva:** por sitio, 7 salvas diarias, 4 semanales y 4 mensuales.
+  Repetir un comando continúa la serie; nada se sobrescribe.
+- **Espacio:** usa [restic](https://restic.net), que guarda una sola vez lo que
+  no cambia. Cada salva se restaura completa por sí sola.
+- **Ubicación:** ofrece un volumen aparte si lo detecta; si no,
+  `/var/www/wie-salvas/`. Nunca dentro de una carpeta web. No formatea ni monta
+  discos.
+- **Qué lleva:** ficheros, `wp-config.php`, configuración de nginx del sitio y
+  base de datos. No lleva `updraft/`, `cache/`, `et-cache/` ni `debug.log`.
+- **Restaurar:** hace antes una salva puntual de como está el sitio, lo pone en
+  mantenimiento y, si el resultado no carga, vuelve atrás solo. La puntual
+  caduca a los 4 meses, y puedes borrarla al terminar.
+
+> **La clave.** Las salvas van cifradas. La clave se guarda en el VPS
+> (`/etc/wie/salvas.key`) y en el Llavero de tu Mac. Sin ella no se abren.
+
+> **Lo que no protege todavía.** Las salvas están dentro del VPS: no sirven si
+> pierdes el servidor o alguien entra como root. Las aplicaciones en Docker no
+> se salvan.
+
 ## Colores y códigos de salida
 
 Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
@@ -186,11 +227,12 @@ Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
 
 ## Principios
 
-- **Solo lectura** por defecto. `wie importar` es el único comando que escribe,
-  solo en el VPS de destino y tras tu confirmación. Nunca se escribe en el
-  sitio origen.
-- Nada se borra sin respaldo: `wie importar` guarda antes el estado inicial
-  del VPS. «Limpiar» consiste en no copiar algo al sitio reconstruido.
+- **Solo lectura** por defecto. Solo escriben `wie importar` (en el VPS de
+  destino) y `wie salva` (en tu VPS), siempre tras tu confirmación. Nunca se
+  escribe en el sitio origen.
+- Nada se borra sin respaldo: `wie importar` y `wie salva restaurar` guardan
+  antes el estado actual. «Limpiar» consiste en no copiar algo al sitio
+  reconstruido.
 - **Sin secretos en la salida**: nunca se leen ni se muestran credenciales
   de `wp-config.php`, dumps SQL ni claves privadas. Cada hallazgo llevará
   recurso, tipo, evidencia, confianza, riesgo y recomendación.
@@ -206,7 +248,8 @@ pytest            # tests con fixtures; SSH/scp/tar se simulan, nunca red real
 ```
 
 Estructura: el código vive en [wie/cli.py](wie/cli.py) y
-[wie/importar.py](wie/importar.py). Los paquetes
+[wie/importar.py](wie/importar.py) y [wie/salva.py](wie/salva.py), con el
+programa que corre en el VPS en [wie/servidor/](wie/servidor/). Los paquetes
 `wie/inspectors`, `wie/site`, `wie/report`, `wie/rebuild`, `wie/compare` y
 `wie/knowledge` son la estructura prevista por el briefing (§6) y están
 todavía vacíos; cada inspector será independiente y tendrá sus tests.
