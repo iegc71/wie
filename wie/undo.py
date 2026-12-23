@@ -1,0 +1,1091 @@
+"""Copias antes de cambiar algo y vuelta atrás.
+
+Cada copia es una carpeta fuera de la web con un `manifiesto.json`. Al volver
+atrás, lo que hay en ese momento se aparta en `vuelta-<fecha>`, dentro de la
+propia copia: no se borra.
+
+Nada que pueda escribir el usuario web decide qué hace root:
+- Si el dueño del sitio tiene uid 0, no se hace nada: WP-CLI ejecutaría como
+  root lo que la web puede escribir.
+- La carpeta de la copia es suya, así que todo lo que la toca se ejecuta como
+  él (`_como_dueno`).
+- Los ficheros de root, con su ruta y lo apartado al volver atrás, van a un
+  almacén que solo root puede escribir (`_ALMACEN`). El manifiesto del sitio
+  solo guarda su número, para conservar el orden.
+
+El manifiesto y los nombres que devuelve el servidor son datos: se validan
+antes de usarlos y todo entra en los scripts con `shlex.quote`.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import posixpath
+import re
+import shlex
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from functools import partial
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+# wie.cli antes que el resto: importar y salva se importan con él entre sí.
+from wie.cli import _aviso_echo
+from wie import finding  # el módulo: puede estar aún a medio importar
+from wie.importar import (
+    _DOMINIO_RE,
+    _WP_RAPIDO,
+    _carpeta_respaldos,
+    _detalle,
+    _humano,
+    _parse_claves,
+)
+from wie.importar import _ImportarError as WieError  # una sola clase de error
+
+if TYPE_CHECKING:
+    from wie.session import Sitio
+
+_ALMACEN = "/var/backups/wie"  # las copias de los ficheros de root
+_UID_ROOT = 0
+_AUTOLOAD = ("yes", "no", "on", "off", "auto", "auto-on", "auto-off")
+_TABLA_RE = re.compile(r"[\w$][\w$-]*")
+_MODO_RE = re.compile(r"[0-7]{3,4}")
+_NUMERO_RE = re.compile(r"([0-9]+)(?:\.|$)")  # el de un nombre de copia
+_CARPETA_RE = re.compile(r"([0-9]{8}-[0-9]{6})(?:-([0-9]+))?")
+_COPIAS = {
+    "carpeta": re.compile(r"[0-9]+\.tar\.gz"),
+    "tablas": re.compile(r"[0-9]+\.sql\.gz"),
+    "fichero": re.compile(r"[0-9]+"),
+    "movido": re.compile(r"[0-9]+"),
+}
+
+# Espacio libre donde está (o estará) la copia. Necesita B.
+_LIBRE = r"""
+D=$B
+while [ ! -d "$D" ]; do D=$(dirname "$D"); done
+printf 'WIE\tlibre_kb\t%s\n' "$(df -Pk "$D" | awk 'NR==2{print $4}')"
+"""
+
+# Crea $D, o $D-2, $D-3… si ya existe: dos copias nunca comparten carpeta.
+_CREAR = r"""
+N=1; C=$D
+while [ -e "$C" ] || ! mkdir "$C"; do
+  [ -e "$C" ] || exit 3
+  N=$((N+1)); C="$D-$N"
+done
+"""
+
+# Aparta $R/$P en $T/sustituido sin meterlo dentro de algo ya apartado. Deja en S
+# dónde ha quedado. Necesita R, P, T y N (número de la copia).
+_APARTAR = r"""
+S=""
+if [ -e "$R/$P" ] || [ -L "$R/$P" ]; then
+  S="$T/sustituido/$P"
+  if [ -e "$S" ] || [ -L "$S" ]; then S="$T/sustituido/_$N/$P"; fi
+  mkdir -p "$(dirname "$S")"
+  mv "$R/$P" "$S"
+fi
+"""
+
+# Del almacén: de root ($U), sin ser un enlace y sin que otros puedan escribir.
+_SEGURO = r"""seguro() {
+  [ ! -L "$2" ] && [ "$1" "$2" ] &&
+  ls -ldn "$2" | awk -v u="$U" '{ exit !($3 == u && substr($1,6,1) != "w" && substr($1,9,1) != "w") }'
+}
+"""
+
+# Root no se fía de la ruta: entra en la carpeta de $F, comprueba dónde está de
+# verdad y desde ahí usa nombres relativos, que un cambio posterior no desvía.
+# ESPERADA es la ruta real guardada; vacía, al copiar.
+_EN_SU_CARPETA = r"""
+cd -P "$(dirname "$F")" 2>/dev/null || { echo "wie: no existe la carpeta de $F o no puedo entrar en ella" >&2; exit 3; }
+DIR=$(pwd -P); NOMBRE=$(basename "$F"); REAL="${DIR%/}/$NOMBRE"
+[ -z "$ESPERADA" ] || [ "$REAL" = "$ESPERADA" ] || { echo "wie: la ruta real de $F ya no es $ESPERADA sino $REAL" >&2; exit 3; }
+[ ! -L "./$NOMBRE" ] || { echo "wie: $F es un enlace simbólico" >&2; exit 3; }
+[ ! -e "./$NOMBRE" ] || [ -f "./$NOMBRE" ] || { echo "wie: $F no es un fichero" >&2; exit 3; }
+"""
+
+# Lo recién leído con `cp -P` tiene que ser un fichero: un enlace sigue siéndolo.
+_NORMAL = r"""normal() {
+  [ ! -L "$1" ] && [ -f "$1" ] && return 0
+  rm -rf "$1"; echo "wie: $F no es un fichero normal" >&2; exit 3
+}
+"""
+
+# Una subcarpeta solo de root dentro de la verificada. Lo nuevo se escribe en
+# ella y entra con un renombrado que no sigue enlaces ni entra en carpetas (-T en
+# GNU, -h en BSD): el fichero activo nunca queda a medias. Necesita `seguro`.
+_EN_PRIVADO = r"""
+TMP=$(mktemp -d ./.wie.XXXXXX)
+cd -P "$TMP"
+{ [ "$(pwd -P)" = "${DIR%/}/${TMP#./}" ] && seguro -d .; } || { echo "wie: la subcarpeta temporal de $F no es la que he creado" >&2; exit 3; }
+trap 'rm -f ./nuevo; cd -P .. && rmdir "$TMP" || :' EXIT
+renombrar() {
+  if mv --help 2>&1 | grep -q -e '-T'; then mv -fT "$1" "$2"
+  else { [ -L "$2" ] || [ ! -d "$2" ]; } && mv -fh "$1" "$2"; fi
+}
+poner() { cp -p "$1" ./nuevo && renombrar ./nuevo "../$NOMBRE"; }
+"""
+
+# Lo que pide copiar $F (0 si no existe).
+_MEDIR_FICHERO = r"""if [ -e "$F" ]; then
+  [ -f "$F" ] || { echo "wie: $F no es un fichero" >&2; exit 3; }
+  K=$(du -skL "$F" | cut -f1)
+else
+  D=$(dirname "$F")
+  [ ! -d "$D" ] || [ -x "$D" ] || { echo "wie: no puedo mirar dentro de $D" >&2; exit 3; }
+  K=0
+fi
+printf 'WIE\tnecesita_kb\t%s\n' "$K"
+"""
+
+# Lo que ocupa lo que hay ahora en $F y habrá que apartar.
+_MEDIR_APARTADO = r"""KB=0
+[ ! -e "$F" ] || KB=$(du -skL "$F" | cut -f1)
+printf 'WIE\tnecesita_kb\t%s\n' "$KB"
+"""
+
+_AUTOLOAD_PHP = r"""<?php
+// $args[0] = JSON {"opcion": "valor de autoload anterior"}, en base64.
+global $wpdb;
+$mal = [];
+foreach (json_decode(base64_decode($args[0]), true) as $opcion => $antes) {
+    if (!in_array($antes, ['yes', 'no', 'on', 'off', 'auto', 'auto-on', 'auto-off'], true)) { $mal[] = $opcion; continue; }
+    $r = $wpdb->update($wpdb->options, ['autoload' => $antes], ['option_name' => $opcion]);
+    if ($r === false) { $mal[] = $opcion; }
+    wp_cache_delete($opcion, 'options');
+}
+wp_cache_delete('alloptions', 'options');
+wp_cache_delete('notoptions', 'options');
+echo 'WIE_JSON ' . wp_json_encode(['fallos' => $mal]) . "\n";
+"""
+
+
+def _ahora() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _variables(**valores: str) -> str:
+    return "".join(f"{nombre}={shlex.quote(valor)}\n" for nombre, valor in valores.items())
+
+
+def _como_dueno(s: Sitio, script: str, *, entrada: bytes | None = None):
+    """Todo lo que toca la carpeta del sitio pasa por aquí, WP-CLI incluido."""
+    r = s.remoto
+    if r.modo != "root":
+        return r.run(script, entrada=entrada)
+    # Como root, un enlace puesto por el sitio desviaría la escritura.
+    orden = r.cabecera() + "ALLOWROOT=\ncd /\n" + script
+    return r.run(
+        'command -v runuser >/dev/null 2>&1 || { echo "wie: falta runuser en el servidor: '
+        'sin él no puedo actuar como el dueño del sitio" >&2; exit 3; }\n'
+        f"exec runuser -u {shlex.quote(r.owner)} -- sh -c {shlex.quote(orden)}\n",
+        entrada=entrada,
+        como_dueno=False,
+        sitio=False,
+    )
+
+
+def _ejecutar(
+    s: Sitio, script: str, accion: str, *, root: bool = False, entrada: bytes | None = None
+) -> str:
+    """Ejecuta como el dueño del sitio (o como root) y falla si el script falla."""
+    if root:
+        r = s.remoto.como_root(script, entrada=entrada)
+    else:
+        r = _como_dueno(s, script, entrada=entrada)
+    if r.returncode != 0:
+        raise WieError(f"falló al {accion} en el VPS ({_detalle(r)}).")
+    return r.stdout
+
+
+def _exigir_dueno(s: Sitio) -> None:
+    """Con un dueño de uid 0, WP-CLI ejecutaría como root código que la web puede escribir."""
+    owner = s.remoto.owner
+    r = s.remoto.run(f"id -u {shlex.quote(owner)}\n", como_dueno=False, sitio=False)
+    uid = r.stdout.strip()
+    if owner == "root" or (uid.isdigit() and int(uid) == 0):
+        raise WieError(
+            f"el dueño del sitio es «{owner}», con uid 0: WordPress y sus plugins se ejecutarían "
+            "como root, así que no toco nada. El sitio no debe ser de root: dale un usuario "
+            "propio (en WordOps, www-data) y vuelve a intentarlo."
+        )
+    if r.returncode != 0 or not uid.isdigit():
+        raise WieError(f"no pude saber el uid de «{owner}», el dueño del sitio: no toco nada.")
+
+
+def _php(s: Sitio, codigo: str, *args: str):
+    """`Sitio.php`, como el dueño también cuando se entra como root."""
+    if s.remoto.modo == "root":
+        s = replace(s, remoto=SimpleNamespace(run=partial(_como_dueno, s)))
+    return s.php(codigo, *args)
+
+
+def _base(s: Sitio) -> str:
+    """La carpeta donde van las copias de este sitio."""
+    r = s.remoto
+    home = s.info.get("home_dir", "")
+    if r.modo == "root" and posixpath.dirname(r.cfg) == r.root.rstrip("/"):
+        # `home_dir` es el de root, donde el dueño no puede escribir.
+        home = r.run(
+            f"getent passwd {shlex.quote(r.owner)} | cut -d: -f6", como_dueno=False, sitio=False
+        ).stdout.strip()
+        if not home.startswith("/"):
+            raise WieError(f"no sé cuál es la carpeta personal de «{r.owner}»: no hago la copia.")
+    return posixpath.dirname(_carpeta_respaldos(r.root, r.cfg, home, s.dominio, "x"))
+
+
+def _ruta_valida(ruta, *, root: bool = False) -> bool:
+    """Relativa a la raíz del sitio (absoluta si es de root), sin `.` ni `..`."""
+    if not isinstance(ruta, str) or any(c in ruta for c in "\0\n\r"):
+        return False
+    if root:
+        if not ruta.startswith("/"):
+            return False
+        ruta = ruta[1:]
+    return all(parte not in ("", ".", "..") for parte in ruta.split("/"))
+
+
+def _exigir_ruta(ruta: str, *, root: bool = False) -> None:
+    if not _ruta_valida(ruta, root=root):
+        forma = "absoluta" if root else "relativa a la raíz del sitio"
+        raise WieError(f"ruta no válida para una copia: «{ruta}» (tiene que ser {forma}, sin «..»).")
+
+
+def _tablas_validas(tablas) -> bool:
+    return (
+        isinstance(tablas, list)
+        and bool(tablas)
+        and all(isinstance(t, str) and _TABLA_RE.fullmatch(t) for t in tablas)
+    )
+
+
+def _modo_valido(modo) -> bool:
+    """Tres o cuatro dígitos octales, sin escritura para otros."""
+    return isinstance(modo, str) and bool(_MODO_RE.fullmatch(modo)) and not int(modo, 8) & 0o002
+
+
+def _numero_valido(numero) -> bool:
+    return type(numero) is int and numero > 0  # `True` no es un número
+
+
+def _elemento_valido(e: dict, cfg: str) -> bool:
+    """¿Se puede usar un elemento del manifiesto del sitio? `cfg`, el wp-config.php de ahora."""
+    tipo = e.get("tipo")
+    if tipo == "autoload":
+        return isinstance(e.get("opcion"), str) and bool(e["opcion"]) and e.get("antes") in _AUTOLOAD
+    if not isinstance(tipo, str) or tipo not in _COPIAS:
+        return False
+    if tipo == "fichero" and e.get("root") is True:
+        return _numero_valido(e.get("id"))  # lo demás sale del almacén de root
+    copia = e.get("copia")
+    if not isinstance(copia, str) or not _COPIAS[tipo].fullmatch(copia):
+        return False
+    if tipo == "tablas":
+        return _tablas_validas(e.get("tablas"))
+    if tipo == "fichero":
+        if e.get("root") is not False or not isinstance(e.get("existia"), bool):
+            return False
+        if "modo" in e and not _modo_valido(e["modo"]):
+            return False
+        ruta = e.get("ruta")
+        return _ruta_valida(ruta) or (ruta == cfg and _ruta_valida(cfg, root=True))
+    return _ruta_valida(e.get("ruta"))
+
+
+def _entrada_de_root(e) -> bool:
+    return (
+        isinstance(e, dict)
+        and _numero_valido(e.get("id"))
+        and _ruta_valida(e.get("ruta"), root=True)
+        and _ruta_valida(e.get("real"), root=True)
+        and isinstance(e.get("existia"), bool)
+    )
+
+
+def _es_de_root(e: dict) -> bool:
+    return e.get("tipo") == "fichero" and e.get("root") is True
+
+
+def _nombre(e: dict) -> str:
+    if e["tipo"] == "tablas":
+        return "las tablas " + ", ".join(e["tablas"][:3]) + ("…" if len(e["tablas"]) > 3 else "")
+    if e["tipo"] == "autoload":
+        return f"el autoload de «{e['opcion']}»"
+    return f"«{e['ruta']}»"
+
+
+def _variable_fichero(ruta: str) -> str:
+    # Relativa: cuelga de $R, que solo existe en los scripts del sitio.
+    return f"F={shlex.quote(ruta)}\n" if ruta.startswith("/") else f'F="$R/"{shlex.quote(ruta)}\n'
+
+
+@dataclass
+class Copia:
+    """Lo que se guarda antes de un cambio. La carpeta nace con el primer elemento."""
+
+    s: Sitio
+    comando: str
+    fecha: str
+    raiz: str  # la web: varias pueden compartir dominio y carpeta de copias
+    base: str | None = None  # donde van las copias del sitio; se sabe al usarla
+    ruta: str | None = None  # carpeta de la copia en el servidor
+    estado: str = "en curso"  # → hecha → deshecha
+    elementos: list[dict] = field(default_factory=list)
+    bytes: int = 0  # tamaño en disco (sin lo de root); solo al listar
+    _numero: int = 0
+    _de_root: list[dict] | None = None  # lo escrito en el almacén; None: sin crear
+    _listada: bool = False  # leída del servidor: puede tener cosas sin apuntar
+
+    # --- Crear y listar -----------------------------------------------------
+
+    @classmethod
+    def crear(cls, s: Sitio, comando: str) -> Copia:
+        """No escribe nada: solo comprueba de quién es el sitio."""
+        _exigir_dueno(s)
+        return cls(s, comando, _ahora(), s.remoto.root)
+
+    @classmethod
+    def listar(cls, s: Sitio) -> list[Copia]:
+        """Las copias de este sitio con manifiesto, de la más nueva a la más vieja."""
+        _exigir_dueno(s)
+        base = _base(s)
+        salida = _ejecutar(
+            s,
+            _variables(B=base)
+            + r"""for d in "$B"/*/; do
+  d=${d%/}; m="$d/manifiesto.json"
+  [ -f "$m" ] || continue
+  printf 'WIE\t%s\t%s\t%s\n' "${d##*/}" "$(du -sk "$d" 2>/dev/null | cut -f1)" "$(tr -d '\t\r\n' < "$m")"
+done
+""",
+            "leer las copias",
+        )
+        copias = []
+        for linea in salida.split("\n"):
+            partes = linea.split("\t", 3)
+            if len(partes) != 4 or partes[0] != "WIE":
+                continue
+            _, nombre, kb, texto = partes
+            orden = _CARPETA_RE.fullmatch(nombre)
+            if not orden:
+                continue
+            try:
+                m = json.loads(texto)
+                if m["version"] != 1:
+                    raise ValueError
+                sitio, raiz, elementos = m["sitio"], m["raiz"], m["elementos"]
+                datos = [m["comando"], m["fecha"], m["estado"], raiz]
+                if not all(isinstance(d, str) for d in datos) or not isinstance(elementos, list):
+                    raise ValueError
+                if not all(isinstance(e, dict) and isinstance(e.get("tipo"), str) for e in elementos):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError):
+                _aviso_echo(
+                    f"Aviso: ignoro la copia {finding.limpio(base)}/{nombre}: su manifiesto no "
+                    "se entiende.",
+                    err=True,
+                )
+                continue
+            # La carpeta puede ser común a varios sitios, hasta del mismo dominio.
+            if sitio != s.dominio or raiz != s.remoto.root:
+                continue
+            copia = cls(
+                s, datos[0], datos[1], raiz, base=base, ruta=f"{base}/{nombre}", estado=datos[2],
+                elementos=elementos, bytes=int(kb) * 1024 if kb.isdigit() else 0, _listada=True,
+            )
+            copias.append(((orden[1], int(orden[2] or 1)), copia))
+        return [copia for _, copia in sorted(copias, key=lambda par: par[0], reverse=True)]
+
+    def borrar(self) -> None:
+        """Borra la copia entera, también lo apartado al volver atrás.
+
+        Primero la parte de root: si falla, la otra se queda como está.
+        """
+        if self.ruta is None:
+            return
+        self._exigir_misma_web()
+        _exigir_dueno(self.s)
+        if self.s.root or any(map(_es_de_root, self.elementos)):
+            # Así lo escribe `_escribir_en_root`.
+            suyo = " && ".join(
+                f'grep -qF -- {shlex.quote(texto)} "$A/manifiesto.json"'
+                for texto in ('"copia": ' + json.dumps(self.ruta), '"raiz": ' + json.dumps(self.raiz))
+            )
+            _ejecutar(
+                self.s,
+                _variables(A=self._almacen())
+                + '[ -e "$A" ] || [ -L "$A" ] || exit 0\n'
+                + '{ [ ! -L "$A" ] && [ -d "$A" ]; } || exit 3\n'
+                + f'[ ! -f "$A/manifiesto.json" ] || {{ {suyo}; }} '
+                + '|| { echo "wie: la parte de root es de otra copia o de otra web" >&2; exit 3; }\n'
+                + 'rm -rf "$A"\n',
+                "borrar la parte de root de la copia",
+                root=True,
+            )
+        _ejecutar(
+            self.s, _variables(B=self.ruta) + '[ -d "$B" ] || exit 3\nrm -rf "$B"\n', "borrar la copia"
+        )
+
+    # --- Piezas -------------------------------------------------------------
+
+    def _donde(self) -> str:
+        """La carpeta de la copia, o donde va a estar."""
+        if self.ruta is not None:
+            return self.ruta
+        if self.base is None:
+            self.base = _base(self.s)
+        return self.base
+
+    def _exigir_misma_web(self) -> None:
+        if self.raiz != self.s.remoto.root:
+            raise WieError(
+                f"la copia {self.ruta} es de otra web ({self.raiz}), no de {self.s.remoto.root}: "
+                "no toco nada."
+            )
+
+    def _almacen(self) -> str:
+        """La carpeta de root de esta copia."""
+        nombre = posixpath.basename(self.ruta)
+        if not _DOMINIO_RE.match(self.s.dominio) or not _CARPETA_RE.fullmatch(nombre):
+            raise WieError(f"no puedo formar la carpeta de root de la copia {self.ruta}.")
+        return f"{_ALMACEN}/{self.s.dominio}/{nombre}"
+
+    def _medir(
+        self, script: str, *, carpeta: str, root: bool = False, accion: str = "medir el espacio"
+    ) -> tuple[int, int]:
+        """(KB que pide `script`, KB libres). Sin `script` solo mide lo libre."""
+        salida = _ejecutar(self.s, _variables(B=carpeta) + script + _LIBRE, accion, root=root)
+        datos = _parse_claves(salida)
+        necesita = datos.get("necesita_kb", "" if script else "0")
+        libre = datos.get("libre_kb", "")
+        if not necesita.isdigit() or not libre.isdigit():
+            raise WieError("no pude medir el espacio en el servidor: no hago la copia sin saberlo.")
+        return int(necesita), int(libre)
+
+    @staticmethod
+    def _exigir_espacio(necesita: int, libre: int) -> None:
+        if libre * 2 < necesita * 3:  # 1,5 veces
+            raise WieError(
+                f"no hay espacio suficiente para la copia: hacen falta "
+                f"{_humano(necesita * 1536)} libres y quedan {_humano(libre * 1024)}."
+            )
+
+    def _nueva_carpeta(self, destino: str, script: str = "", *, root: bool = False) -> str:
+        """Crea `destino`, o con sufijo si ya existe, y devuelve cuál ha sido."""
+        salida = _ejecutar(
+            self.s,
+            "set -e\n" + ("umask 077\n" if root else "") + _variables(D=destino)
+            + 'mkdir -p "$(dirname "$D")"\n' + _CREAR + script + "printf 'WIE\\tn\\t%s\\n' \"$N\"\n",
+            "crear la carpeta de la copia",
+            root=root,
+        )
+        n = _parse_claves(salida).get("n", "")
+        if not n.isdigit():
+            raise WieError("no pude crear la carpeta de la copia en el servidor.")
+        return destino if n == "1" else f"{destino}-{n}"
+
+    def _abrir_carpeta(self) -> None:
+        if self.ruta is None:
+            self.ruta = self._nueva_carpeta(
+                f"{self._donde()}/{self.fecha}", 'chmod 700 "$(dirname "$C")" "$C"\n'
+            )
+
+    def _abrir_almacen(self) -> str:
+        """Crea, como root y solo para root, la carpeta de root de esta copia."""
+        self._abrir_carpeta()
+        almacen = self._almacen()
+        if self._de_root is None and self._listada:
+            self._de_root = self._entradas_de_root()
+        if self._de_root is None:
+            dominio = posixpath.dirname(almacen)
+            _ejecutar(
+                self.s,
+                "set -e\n" + _variables(U=str(_UID_ROOT), B=_ALMACEN, D=dominio, A=almacen) + _SEGURO
+                + 'mkdir -p "$(dirname "$B")"\numask 077\nmkdir -p "$D"\n'
+                + '{ seguro -d "$B" && seguro -d "$D"; } '
+                + '|| { echo "wie: $D no es solo de root" >&2; exit 3; }\n'
+                + 'mkdir "$A"\n',  # si ya existe es de otra copia: no se reutiliza
+                "crear la carpeta de root de la copia",
+                root=True,
+            )
+            self._de_root = []
+        return almacen
+
+    def _reservar(self, sufijo: str = "") -> str:
+        """Crea la carpeta si falta y da el nombre de la siguiente copia."""
+        self._abrir_carpeta()
+        # El número no se reutiliza aunque el intento falle: puede haber algo dentro.
+        self._numero = max([self._numero, *self._numeros_usados()]) + 1
+        return f"{self._numero}{sufijo}"
+
+    def _numeros_usados(self) -> list[int]:
+        nombres = [e.get("copia") for e in self.elementos]
+        if self._listada:  # un intento fallido deja su fichero sin apuntar
+            salida = _ejecutar(self.s, _variables(B=self.ruta) + 'ls -1 "$B"\n', "mirar la copia")
+            nombres += salida.split("\n")
+        usados = [int(m[1]) for n in nombres if isinstance(n, str) and (m := _NUMERO_RE.match(n))]
+        de_root = [*self.elementos, *(self._de_root or [])]
+        return usados + [e["id"] for e in de_root if _numero_valido(e.get("id"))]
+
+    def _copiar(self, script: str, que: str, *, root: bool = False) -> str:
+        try:
+            return _ejecutar(self.s, script, f"copiar {que}", root=root)
+        except WieError as exc:
+            raise WieError(f"{exc} La copia queda sin terminar en {self.ruta}.") from exc
+
+    def _escribir(self, carpeta: str, datos: dict, *, root: bool = False) -> None:
+        """Sustituye de una vez el `manifiesto.json` de `carpeta`."""
+        texto = json.dumps(datos).encode()  # solo ASCII
+        _ejecutar(
+            self.s,
+            "set -e\n" + ("umask 077\n" if root else "") + _variables(B=carpeta)
+            + 'cat > "$B/manifiesto.json.tmp"\n'
+            # Si la conexión se corta, `cat` acaba bien con medio manifiesto.
+            + f'[ "$(wc -c < "$B/manifiesto.json.tmp")" -eq {len(texto)} ]\n'
+            + 'mv "$B/manifiesto.json.tmp" "$B/manifiesto.json"\n',
+            f"apuntar la copia en {carpeta}",
+            root=root,
+            entrada=texto,
+        )
+
+    def _escribir_manifiesto(self) -> None:
+        self._escribir(
+            self.ruta,
+            {
+                "version": 1,
+                "comando": self.comando,
+                "sitio": self.s.dominio,
+                "fecha": self.fecha,
+                "raiz": self.raiz,
+                "estado": self.estado,
+                "elementos": self.elementos,
+            },
+        )
+
+    def _escribir_en_root(self, elementos: list[dict]) -> None:
+        self._escribir(
+            self._almacen(),
+            {
+                "version": 1,
+                "sitio": self.s.dominio,
+                "copia": self.ruta,
+                "raiz": self.raiz,
+                "elementos": elementos,
+            },
+            root=True,
+        )
+        self._de_root = elementos
+
+    def _apuntar(self, elemento: dict) -> dict:
+        self.elementos.append(elemento)
+        try:
+            self._escribir_manifiesto()
+        except WieError:
+            self.elementos.pop()
+            raise
+        return elemento
+
+    def terminar(self) -> None:
+        if not self.elementos:
+            return
+        self.estado = "hecha"
+        self._escribir_manifiesto()
+
+    # --- Guardar ------------------------------------------------------------
+
+    def carpeta(self, ruta: str) -> dict:
+        """Guarda una carpeta (o un fichero) de la raíz del sitio."""
+        _exigir_ruta(ruta)
+        medida = _variables(P=ruta) + r"""[ -e "$R/$P" ] || [ -L "$R/$P" ] || { echo "wie: no existe $P" >&2; exit 3; }
+[ ! -L "$R/$P" ] || { echo "wie: $P es un enlace simbólico y no puedo copiar lo que hay dentro" >&2; exit 3; }
+printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$R/$P" | cut -f1)"
+"""
+        self._exigir_espacio(*self._medir(medida, carpeta=self._donde()))
+        copia = self._reservar(".tar.gz")
+        self._copiar(
+            "set -e\n" + _variables(B=self.ruta, P=ruta, K=copia)
+            + 'tar -C "$R" -czf "$B/$K" -- "$P"\n',
+            f"«{ruta}»",
+        )
+        return self._apuntar({"tipo": "carpeta", "ruta": ruta, "copia": copia})
+
+    def _tamanos(self) -> dict[str, int]:
+        """Bytes de datos de cada tabla de la base. Consulta fija: sin nombres dentro."""
+        salida = _ejecutar(
+            self.s,
+            'wpx db query "SELECT table_name, data_length FROM information_schema.tables '
+            f'WHERE table_schema = DATABASE()" --skip-column-names {_WP_RAPIDO}',
+            "medir las tablas",
+        )
+        tamanos = {}
+        for linea in salida.split("\n"):
+            partes = linea.rstrip("\r").split("\t")
+            if len(partes) == 2:  # las vistas dan NULL
+                tamanos[partes[0]] = int(partes[1]) if partes[1].isdigit() else 0
+        if not tamanos:
+            raise WieError("no pude listar las tablas de la base de datos.")
+        return tamanos
+
+    def _tablas_del_sitio(self) -> list[str]:
+        salida = _ejecutar(
+            self.s,
+            f"wpx db tables --all-tables-with-prefix --format=csv {_WP_RAPIDO}",
+            "listar las tablas del sitio",
+        )
+        lineas = [l.strip() for l in salida.split("\n") if l.strip()]  # antes puede haber avisos
+        tablas = lineas[-1].split(",") if lineas else []
+        if not _tablas_validas(tablas):
+            raise WieError("no pude saber cuáles son las tablas de este sitio.")
+        return tablas
+
+    @staticmethod
+    def _volcar(carpeta: str, tablas: list[str], copia: str, fallo: str) -> str:
+        """Script que vuelca `tablas` en `carpeta/copia` y comprueba que está entero."""
+        return (
+            "set -e\n" + _variables(B=carpeta, K=copia)
+            # `sh` no tiene `pipefail`: el código de `db export` sale por el descriptor 3.
+            + f"E=$( {{ {{ C=0; wpx db export - --tables={shlex.quote(','.join(tablas))} {_WP_RAPIDO} "
+            + '|| C=$?; echo "$C" >&3; } | gzip -1 > "$B/$K"; } 3>&1 )\n'
+            # Y la marca del final, en su línea: también puede ser texto dentro de una fila.
+            + '{ [ "$E" = 0 ] && gzip -dc "$B/$K" | tail -n 1 | grep -q "^-- Dump completed"; } '
+            + f'|| {{ echo "wie: {fallo}" >&2; exit 3; }}\n'
+            + 'chmod 600 "$B/$K"\n'
+        )
+
+    def tablas(self, tablas: list[str] | None) -> dict:
+        """Guarda esas tablas; con None, las que tienen el prefijo del sitio."""
+        tablas = self._tablas_del_sitio() if tablas is None else list(tablas)
+        if not _tablas_validas(tablas):
+            raise WieError("lista de tablas no válida para una copia.")
+        tamanos = self._tamanos()
+        faltan = [t for t in tablas if t not in tamanos]
+        if faltan:
+            raise WieError(f"no existen estas tablas: {', '.join(faltan[:5])}.")
+        necesita = sum(tamanos[t] for t in tablas) // 1024 + 1
+        _, libre = self._medir("", carpeta=self._donde())
+        self._exigir_espacio(necesita, libre)
+        copia = self._reservar(".sql.gz")
+        self._copiar(self._volcar(self.ruta, tablas, copia, "copia incompleta"), "las tablas")
+        return self._apuntar({"tipo": "tablas", "tablas": tablas, "copia": copia})
+
+    def fichero(self, ruta: str, root: bool = False) -> dict:
+        """Guarda un fichero, o apunta que no existía.
+
+        Sin `root` la ruta es relativa a la raíz del sitio; la única absoluta
+        que se admite es la del wp-config.php. Con `root`, absoluta, y la copia
+        va al almacén de root.
+        """
+        if root:
+            return self._fichero_de_root(ruta)
+        if not (ruta == self.s.remoto.cfg and _ruta_valida(ruta, root=True)):
+            _exigir_ruta(ruta)
+        variable = _variable_fichero(ruta)
+        self._exigir_espacio(*self._medir(variable + _MEDIR_FICHERO, carpeta=self._donde()))
+        copia = self._reservar()
+        # El wp-config.php lleva claves: que la copia la lea solo su dueño. Sus
+        # permisos se apuntan para devolvérselos si hay que volver a crearlo.
+        privada = (
+            'if [ "$F" = "$CFG" ]; then M=$(stat -Lc %a "$F" 2>/dev/null || stat -L -f %Lp "$F"); '
+            f'chmod 600 "$B/{copia}"; fi; '
+        )
+        salida = self._copiar(
+            "set -e\n" + _variables(B=self.ruta, M="") + variable
+            + f'{{ [ ! -e "$B/{copia}" ] && [ ! -L "$B/{copia}" ]; }} || exit 3\n'
+            + f'if [ -e "$F" ]; then cp -p "$F" "$B/{copia}"; {privada}E=si; else E=no; fi\n'
+            + "printf 'WIE\\texistia\\t%s\\nWIE\\tmodo\\t%s\\n' \"$E\" \"$M\"\n",
+            f"«{ruta}»",
+        )
+        datos = _parse_claves(salida)
+        elemento = {
+            "tipo": "fichero", "ruta": ruta, "copia": copia, "root": False,
+            "existia": self._existia(datos, ruta),
+        }
+        if self._es_config(ruta) and elemento["existia"]:
+            modo = datos.get("modo", "")
+            if not re.fullmatch(r"[0-7]{1,4}", modo):
+                raise WieError(f"no pude saber los permisos de «{ruta}»: no apunto la copia.")
+            elemento["modo"] = format(int(modo, 8) & ~0o002, "03o")
+        return self._apuntar(elemento)
+
+    def _es_config(self, ruta: str) -> bool:
+        completa = ruta if ruta.startswith("/") else f"{self.s.remoto.root}/{ruta}"
+        return completa == self.s.remoto.cfg
+
+    def _existia(self, datos: dict, ruta: str) -> bool:
+        if datos.get("existia") not in ("si", "no"):
+            raise WieError(f"no pude comprobar la copia de «{ruta}» en {self.ruta}.")
+        return datos["existia"] == "si"
+
+    def _fichero_de_root(self, ruta: str) -> dict:
+        _exigir_ruta(ruta, root=True)
+        variables = _variables(ESPERADA="") + _variable_fichero(ruta)
+        # El espacio se mira donde va la copia: el almacén de root.
+        medida = variables + _EN_SU_CARPETA + _MEDIR_FICHERO
+        self._exigir_espacio(*self._medir(medida, carpeta=_ALMACEN, root=True))
+        almacen = self._abrir_almacen()
+        numero = int(self._reservar())
+        salida = self._copiar(
+            "set -e\n" + _variables(A=almacen) + variables + _NORMAL + _EN_SU_CARPETA
+            + f'{{ [ ! -e "$A/{numero}" ] && [ ! -L "$A/{numero}" ]; }} || exit 3\n'
+            + "E=no\n"
+            + 'if [ -e "./$NOMBRE" ] || [ -L "./$NOMBRE" ]; then\n'
+            + f'  cp -pP "./$NOMBRE" "$A/{numero}"\n  normal "$A/{numero}"\n  E=si\nfi\n'
+            + "printf 'WIE\\texistia\\t%s\\nWIE\\treal\\t%s\\n' \"$E\" \"$REAL\"\n",
+            f"«{ruta}»",
+            root=True,
+        )
+        datos = _parse_claves(salida)
+        existia = self._existia(datos, ruta)
+        entrada = {"id": numero, "ruta": ruta, "real": datos.get("real", ""), "existia": existia}
+        if not _entrada_de_root(entrada):
+            raise WieError(f"no pude saber la ruta real de «{ruta}»: no la apunto.")
+        antes = self._de_root
+        self._escribir_en_root([*antes, entrada])
+        try:
+            return self._apuntar({"tipo": "fichero", "root": True, "id": numero})
+        except WieError:
+            # Un `id` que el manifiesto del sitio no menciona impediría volver atrás.
+            self._escribir_en_root(antes)
+            raise
+
+    def autoload(self, opcion: str, antes: str) -> dict:
+        """Apunta el `autoload` que tenía una opción. No escribe nada más en disco."""
+        elemento = {"tipo": "autoload", "opcion": opcion, "antes": antes}
+        if not _elemento_valido(elemento, self.s.remoto.cfg):
+            raise WieError(f"no sé guardar el autoload «{antes}» de la opción «{opcion}».")
+        if self.ruta is None:
+            _, libre = self._medir("", carpeta=self._donde())
+            self._exigir_espacio(1, libre)
+        self._abrir_carpeta()
+        return self._apuntar(elemento)
+
+    def mover(self, ruta: str) -> dict:
+        """Saca un fichero de la web y lo guarda en la copia."""
+        _exigir_ruta(ruta)
+        variables = _variables(P=ruta) + 'F="$R/$P"\n'
+        medida = variables + r"""[ -f "$F" ] || [ -L "$F" ] || { echo "wie: $P no es un fichero" >&2; exit 3; }
+printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$F" | cut -f1)"
+"""
+        self._exigir_espacio(*self._medir(medida, carpeta=self._donde()))
+        copia = self._reservar()
+        # Primero se apunta: si luego no se llega a mover, al volver atrás se salta.
+        elemento = self._apuntar({"tipo": "movido", "ruta": ruta, "copia": copia})
+        try:
+            _ejecutar(
+                self.s,
+                "set -e\n" + _variables(B=self.ruta) + variables
+                + f'{{ [ ! -e "$B/{copia}" ] && [ ! -L "$B/{copia}" ]; }} || exit 3\n'
+                # Entre discos, `mv` copia: si falla a medias, la copia cortada no vale.
+                + f'mv "$F" "$B/{copia}" || {{ [ ! -e "$F" ] && [ ! -L "$F" ] || rm -f "$B/{copia}"; exit 3; }}\n'
+                # chmod sigue los enlaces: cambiaría los permisos de otro fichero.
+                + f'[ -L "$B/{copia}" ] || chmod 600 "$B/{copia}" || {{ mv "$B/{copia}" "$F"; exit 3; }}\n',
+                f"apartar «{ruta}»",
+            )
+        except WieError as exc:
+            raise WieError(
+                f"{exc} Si «{ruta}» ya no está en su sitio, está en {self.ruta}/{copia}."
+            ) from exc
+        return elemento
+
+    # --- Volver atrás -------------------------------------------------------
+
+    def _no_cuadra(self) -> WieError:
+        return WieError(
+            f"la copia de root {self._almacen()} no cuadra con la copia {self.ruta}: no toco nada."
+        )
+
+    def _entradas_de_root(self) -> list[dict] | None:
+        """Lo apuntado en el almacén de esta copia, comprobado; None si no tiene."""
+        almacen = self._almacen()
+        dominio = posixpath.dirname(almacen)
+        no_es_de_fiar = (
+            '{ echo "wie: la copia de root $A no es de root o la puede escribir otro" >&2; exit 3; }'
+        )
+        salida = _ejecutar(
+            self.s,
+            "set -e\n" + _variables(U=str(_UID_ROOT), B=_ALMACEN, D=dominio, A=almacen) + _SEGURO
+            + '[ -e "$A" ] || [ -L "$A" ] || { printf \'WIE\\talmacen\\tno\\n\'; exit 0; }\n'
+            + f'{{ seguro -d "$B" && seguro -d "$D" && seguro -d "$A"; }} || {no_es_de_fiar}\n'
+            + '[ -e "$A/manifiesto.json" ] || [ -L "$A/manifiesto.json" ] '
+            + '|| { printf \'WIE\\talmacen\\tsin_manifiesto\\n\'; exit 0; }\n'
+            + f'seguro -f "$A/manifiesto.json" || {no_es_de_fiar}\n'
+            + "printf 'WIE\\talmacen\\tsi\\nWIE\\tmanifiesto\\t%s\\n' "
+            + "\"$(tr -d '\\t\\r\\n' < \"$A/manifiesto.json\")\"\n",
+            "leer la copia de root (no toco nada de esta copia)",
+            root=True,
+        )
+        datos = _parse_claves(salida)
+        if datos.get("almacen") in ("no", "sin_manifiesto"):
+            return None
+        try:
+            m = json.loads(datos["manifiesto"])
+            entradas = m["elementos"]
+            suyo = (1, self.s.dominio, self.ruta, self.raiz)
+            if (m["version"], m["sitio"], m["copia"], m["raiz"]) != suyo:
+                raise ValueError
+            if not isinstance(entradas, list) or not all(map(_entrada_de_root, entradas)):
+                raise ValueError
+            if len({x["id"] for x in entradas}) != len(entradas):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise self._no_cuadra() from None
+        return entradas
+
+    def _leer_almacen(self) -> list[dict]:
+        """Los elementos en orden, con los de root completados desde su almacén.
+
+        Del manifiesto del sitio solo se toma su número: ruta, `existia` y copia
+        salen de lo que solo root puede escribir. Se mira aunque el sitio no
+        mencione ninguno: si el almacén guarda alguno, el manifiesto no es el que era.
+        """
+        pedidos = [e["id"] for e in self.elementos if _es_de_root(e)]
+        if not pedidos and not self.s.root:
+            return list(self.elementos)
+        entradas = self._entradas_de_root()
+        if entradas is None:
+            if pedidos:
+                raise WieError(f"la copia de root {self._almacen()} falta: no toco nada.")
+            return list(self.elementos)
+        por_id = {x["id"]: x for x in entradas}
+        if len(set(pedidos)) != len(pedidos) or set(pedidos) != set(por_id):
+            raise self._no_cuadra()
+        return [
+            {**{k: por_id[e["id"]][k] for k in ("id", "ruta", "real", "existia")},
+             "tipo": "fichero", "root": True}
+            if _es_de_root(e) else e
+            for e in self.elementos
+        ]
+
+    def _variables_de_root(self, e: dict) -> str:
+        return (
+            _variables(A=self._almacen(), K=str(e["id"]), ESPERADA=e["real"])
+            + _variable_fichero(e["ruta"])
+        )
+
+    def _comprobar(self, e: dict, tamanos: dict[str, int]) -> int:
+        """Sin tocar nada: la copia está entera. Devuelve los KB que hará falta escribir."""
+        tipo = e["tipo"]
+        if tipo == "autoload":
+            return 0
+        if tipo == "tablas":
+            _ejecutar(
+                self.s,
+                "set -e\n" + _variables(B=self.ruta, K=e["copia"])
+                + 'gzip -t "$B/$K"\n'
+                + "gzip -dc \"$B/$K\" | tail -n 1 | grep -q '^-- Dump completed' "
+                + '|| { echo "wie: la copia $K está incompleta" >&2; exit 3; }\n',
+                f"comprobar la copia {e['copia']}",
+            )
+            return sum(tamanos.get(t, 0) for t in e["tablas"]) // 1024 + 1
+        root = _es_de_root(e)
+        variables = "" if root else _variables(K=e["copia"])
+        if root:
+            script = self._variables_de_root(e) + _EN_SU_CARPETA
+            if e["existia"]:
+                script += (
+                    '{ [ ! -L "$A/$K" ] && [ -f "$A/$K" ]; } '
+                    '|| { echo "wie: falta la copia $A/$K" >&2; exit 3; }\n'
+                )
+            script += _MEDIR_APARTADO
+        elif tipo == "carpeta":
+            script = variables + _variables(P=e["ruta"]) + r"""gzip -t "$B/$K" || { echo "wie: la copia $K está dañada" >&2; exit 3; }
+A=0
+[ ! -e "$R/$P" ] || A=$(du -sk "$R/$P" | cut -f1)
+printf 'WIE\tnecesita_kb\t%s\n' "$((A + $(gzip -dc "$B/$K" | wc -c) / 1024 + 1))"
+"""
+        elif tipo == "fichero":
+            script = variables + _variable_fichero(e["ruta"])
+            if e["existia"]:
+                script += '[ -f "$B/$K" ] || { echo "wie: falta la copia $K" >&2; exit 3; }\n'
+            script += _MEDIR_APARTADO
+        else:  # movido
+            script = variables + _variables(P=e["ruta"]) + r"""A=0
+if [ -e "$B/$K" ] || [ -L "$B/$K" ]; then
+  [ ! -e "$R/$P" ] || A=$(du -sk "$R/$P" | cut -f1)
+else
+  [ -e "$R/$P" ] || [ -L "$R/$P" ] || { echo "wie: falta la copia $K" >&2; exit 3; }
+fi
+printf 'WIE\tnecesita_kb\t%s\n' "$A"
+"""
+        necesita, _ = self._medir(
+            script, carpeta=self._almacen() if root else self.ruta, root=root,
+            accion=f"comprobar la copia de «{e['ruta']}»",
+        )
+        return necesita
+
+    def _restaurar(self, e: dict, vueltas: dict, tamanos: dict[str, int]) -> None:
+        tipo, vuelta = e["tipo"], vueltas[False]
+        if tipo == "autoload":
+            datos = base64.b64encode(json.dumps({e["opcion"]: e["antes"]}).encode()).decode()
+            respuesta = _php(self.s, _AUTOLOAD_PHP, datos)
+            if not isinstance(respuesta, dict) or respuesta.get("fallos") != []:
+                raise WieError("WordPress no pudo cambiar el autoload.")
+            return
+        if tipo == "tablas":
+            self._restaurar_tablas(e, vuelta, tamanos)
+            return
+        if _es_de_root(e):
+            self._restaurar_de_root(e, vueltas[True])
+            return
+        copia = e["copia"]
+        variables = "set -e\n" + _variables(B=self.ruta, T=vuelta, K=copia, N=copia.split(".")[0])
+        if tipo == "carpeta":
+            _ejecutar(
+                self.s,
+                variables + _variables(P=e["ruta"])
+                + 'tar -C "$T/nuevo" -xpzf "$B/$K"\n'
+                + '[ -e "$T/nuevo/$P" ] || exit 3\n'
+                + _APARTAR
+                + 'mkdir -p "$(dirname "$R/$P")"\n'
+                + 'mv "$T/nuevo/$P" "$R/$P" || '
+                + '{ [ -z "$S" ] || [ -e "$R/$P" ] || mv "$S" "$R/$P"; exit 4; }\n',
+                "restaurar la carpeta",
+            )
+        elif tipo == "movido":
+            _ejecutar(
+                self.s,
+                variables + _variables(P=e["ruta"])
+                # Sin la copia: ya se devolvió en un intento anterior.
+                + '[ -e "$B/$K" ] || [ -L "$B/$K" ] || exit 0\n'
+                + _APARTAR
+                + 'mkdir -p "$(dirname "$R/$P")"\n'
+                + f'mv "$B/{copia}" "$R/$P"\n'
+                + '[ -L "$R/$P" ] || chmod 644 "$R/$P"\n',
+                "devolver el fichero",
+            )
+        else:
+            self._restaurar_fichero(e, variables + _variable_fichero(e["ruta"]))
+
+    def _restaurar_fichero(self, e: dict, variables: str) -> None:
+        """Como el dueño. `variables` define B, T, K y F."""
+        script = (
+            variables
+            + 'S="$T/sustituido/$K"\n'
+            + '{ [ ! -e "$S" ] && [ ! -L "$S" ]; } || exit 3\n'
+            + "H=no\n"
+        )
+        if self._es_config(e["ruta"]):
+            # Se rellena sin cambiar sus permisos: la copia está en 600.
+            permisos = f' && chmod {e["modo"]} "$F"' if "modo" in e else ""
+            script += (
+                'if [ -e "$F" ]; then cp -p "$F" "$S"; chmod 600 "$S"; H=si; fi\n'
+                'poner() { if [ -e "$F" ]; then cat "$1" > "$F"; '
+                f'else cp -p "$1" "$F"{permisos}; fi; }}\n'
+            )
+        else:
+            script += (
+                'if [ -e "$F" ]; then cp -p "$F" "$S"; H=si; fi\n'
+                'poner() { cp -p "$1" "$F"; }\n'
+            )
+        script += 'reponer() { if [ "$H" = si ]; then poner "$S"; else rm -f "$F"; fi; }\n'
+        if e["existia"]:
+            script += (
+                'mkdir -p "$(dirname "$F")"\n'
+                f'poner "$B/{e["copia"]}" || {{ reponer; exit 4; }}\n'
+            )
+        else:
+            script += 'if [ -e "$F" ]; then rm "$F"; fi\n'
+        _ejecutar(self.s, script, "restaurar el fichero")
+
+    def _restaurar_de_root(self, e: dict, vuelta: str) -> None:
+        """Como root, sin que un cambio en la carpeta del destino desvíe la escritura."""
+        script = (
+            "set -e\n" + _variables(T=vuelta, U=str(_UID_ROOT)) + self._variables_de_root(e)
+            + _SEGURO + _NORMAL + _EN_SU_CARPETA + _EN_PRIVADO
+            + 'S="$T/sustituido/$K"\n'
+            + '{ [ ! -e "$S" ] && [ ! -L "$S" ]; } || exit 3\n'
+            + "H=no\n"
+            + 'if [ -e "../$NOMBRE" ] || [ -L "../$NOMBRE" ]; then\n'
+            + '  cp -pP "../$NOMBRE" "$S"\n  normal "$S"\n  H=si\nfi\n'
+            + 'reponer() { if [ "$H" = si ]; then poner "$S"; else rm -f "../$NOMBRE"; fi; }\n'
+        )
+        if e["existia"]:
+            script += (
+                'poner "$A/$K" || { echo "wie: no pude escribir $F: sigue como estaba" >&2; exit 4; }\n'
+            )
+        else:
+            script += 'if [ "$H" = si ]; then rm -f "../$NOMBRE"; fi\n'
+        if "nginx" in e["ruta"].split("/")[:-1]:
+            script += (
+                "if ! nginx -t; then\n  reponer\n"
+                '  echo "wie: nginx -t falla con la configuración restaurada; he repuesto la que había" >&2\n'
+                "  exit 4\nfi\nsystemctl reload nginx\n"
+            )
+        _ejecutar(self.s, script, "restaurar el fichero", root=True)
+
+    def _restaurar_tablas(self, e: dict, vuelta: str, tamanos: dict[str, int]) -> None:
+        actuales = [t for t in e["tablas"] if t in tamanos]  # las que falten no se pueden volcar
+        if actuales:
+            _ejecutar(
+                self.s,
+                self._volcar(vuelta, actuales, e["copia"], "no pude guardar las tablas actuales"),
+                "guardar las tablas actuales",
+            )
+        _ejecutar(
+            self.s,
+            "set -e\n" + _variables(B=self.ruta, K=e["copia"])
+            + 'gzip -t "$B/$K"\n'
+            + f'gzip -dc "$B/$K" | wpx db import - {_WP_RAPIDO}\n',
+            "importar las tablas",
+        )
+
+    def restaurar(self) -> str | None:
+        """Vuelve atrás del último elemento al primero y marca la copia `deshecha`.
+
+        Devuelve la carpeta donde queda lo que había (lo de root, en su almacén),
+        o None si no había nada que deshacer. Si algo falla, para ahí; se puede
+        repetir.
+        """
+        if not self.elementos and self.ruta is None:
+            return None
+        self._exigir_misma_web()
+        if not all(_elemento_valido(e, self.s.remoto.cfg) for e in self.elementos):
+            raise WieError(
+                f"el manifiesto de {self.ruta} tiene datos que no son válidos: no toco nada."
+            )
+        _exigir_dueno(self.s)
+        elementos = self._leer_almacen()  # antes que nada: si no cuadra, no se sigue
+        if not elementos:
+            return None
+        tamanos = self._tamanos() if any(e["tipo"] == "tablas" for e in elementos) else {}
+        # Lo de root y lo demás pueden estar en discos distintos.
+        necesita = {False: 0, True: 0}
+        for e in elementos:
+            necesita[_es_de_root(e)] += self._comprobar(e, tamanos)
+        con_root = any(map(_es_de_root, elementos))
+        carpetas = {False: self.ruta}
+        if con_root:
+            carpetas[True] = self._almacen()
+        for root, carpeta in carpetas.items():
+            _, libre = self._medir("", carpeta=carpeta, root=root)
+            self._exigir_espacio(necesita[root], libre)
+        fecha = _ahora()
+        vueltas = {
+            False: self._nueva_carpeta(
+                f"{self.ruta}/vuelta-{fecha}", 'mkdir "$C/nuevo" "$C/sustituido"\n'
+            )
+        }
+        if con_root:
+            vueltas[True] = self._nueva_carpeta(
+                f"{carpetas[True]}/vuelta-{fecha}", 'mkdir "$C/sustituido"\n', root=True
+            )
+        apartado = vueltas[False] + (f" (lo de root, en {vueltas[True]})" if con_root else "")
+        for e in reversed(elementos):
+            try:
+                self._restaurar(e, vueltas, tamanos)
+            except WieError as exc:
+                raise WieError(
+                    f"no pude deshacer {_nombre(e)}: {exc} He parado ahí. Lo que había sigue en "
+                    f"su sitio o apartado en {apartado}; la copia, en {self.ruta}."
+                ) from exc
+        self.estado = "deshecha"
+        try:
+            self._escribir_manifiesto()
+        except WieError as exc:
+            raise WieError(
+                f"he vuelto atrás, pero no pude marcar la copia como deshecha: {exc} Lo que había "
+                f"está en {apartado}."
+            ) from exc
+        return vueltas[False]

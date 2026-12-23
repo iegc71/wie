@@ -518,6 +518,7 @@ class _Remoto:
         self.servidor = servidor
         self.ssh_opts = ssh_opts
         self.modo = "directo"
+        self.me = ""  # usuario conectado
         self.owner = ""
         self.group = ""
         self.root = ""
@@ -579,7 +580,8 @@ class _Remoto:
         self, script: str, *, entrada: bytes | None = None, timeout: float | None = None
     ) -> subprocess.CompletedProcess:
         """Ejecuta `script` como root, sin la cabecera del sitio."""
-        if self.modo != "root":
+        # Quien entra como root no necesita sudo, aunque el modo sea otro.
+        if self.modo != "root" and self.me != "root":
             script = f"sudo -n sh -c {shlex.quote(script)}"
         return self.run(script, entrada=entrada, como_dueno=False, sitio=False, timeout=timeout)
 
@@ -1589,6 +1591,7 @@ def _leer_sitio(remoto: _Remoto) -> tuple[dict, dict]:
         remoto.ok(f"R={shlex.quote(remoto.root)}\n" + _PERMISOS_SCRIPT, "comprobar los permisos",
                   como_dueno=False, sitio=False)
     )
+    remoto.me = permisos.get("me", "")
     remoto.owner = permisos.get("owner", "")
     remoto.group = permisos.get("group", "")
     if permisos.get("me") == remoto.owner:

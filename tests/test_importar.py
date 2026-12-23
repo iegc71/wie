@@ -443,6 +443,29 @@ def test_como_root_usa_sudo_salvo_como_root(monkeypatch, modo, con_sudo):
     assert orden[2] == ("sudo -n sh -c 'nginx -t'" if con_sudo else "nginx -t")
 
 
+@pytest.mark.parametrize("me, owner, con_sudo", [
+    ("root", "root", False),  # queda en modo «directo»
+    ("root", "www-data", False),  # queda en modo «sudo»
+    ("deploy", "www-data", True),
+])
+def test_como_root_no_usa_sudo_si_se_entra_como_root(monkeypatch, me, owner, con_sudo):
+    llamadas = []
+
+    def ssh(comando, **kw):
+        llamadas.append(comando[-1])
+        salida = "WIE\twpbin\t/usr/bin/wp\n"
+        if "sudo_owner=" in comando[-1]:
+            salida = f"WIE\towner\t{owner}\nWIE\tme\t{me}\nWIE\tsudo_owner\tyes\n"
+        return subprocess.CompletedProcess(comando, 0, salida.encode(), b"")
+
+    monkeypatch.setattr(im.subprocess, "run", ssh)
+    remoto = im._Remoto("u@vps", [])
+    im._leer_sitio(remoto)
+    remoto.como_root("nginx -t")
+    orden = shlex.split(llamadas[-1])
+    assert orden[2] == ("sudo -n sh -c 'nginx -t'" if con_sudo else "nginx -t")
+
+
 def _remoto_con_sitio(info: str, *, me: str = "www-data") -> RemotoFalso:
     return RemotoFalso([
         ("CANDIDATE", 0, "CANDIDATE\t/var/www/destino.com/htdocs\t/var/www/destino.com/wp-config.php\t6.8\n"),
