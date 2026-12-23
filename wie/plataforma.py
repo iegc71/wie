@@ -9,6 +9,7 @@ de las salvas también es distinto en cada sistema.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -53,18 +54,19 @@ def consejo_conexion() -> str:
 
 def carpeta_descargas() -> Path:
     """Carpeta de descargas del usuario; en Linux puede llamarse «Descargas»."""
-    if not ES_WINDOWS and not ES_MACOS and shutil.which("xdg-user-dir"):
+    if not ES_WINDOWS and not ES_MACOS:
+        # La misma configuración que lee `xdg-user-dir`, sin lanzar ningún programa.
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
         try:
-            r = subprocess.run(
-                ["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=5, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            r = None
-        ruta = r.stdout.strip() if r and r.returncode == 0 else ""
-        # Sin carpeta de descargas configurada, xdg-user-dir devuelve el home.
-        if ruta and Path(ruta) != Path.home():
-            return Path(ruta)
+            texto = (config / "user-dirs.dirs").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            texto = ""
+        linea = re.search(r'^XDG_DOWNLOAD_DIR="(.*)"', texto, re.MULTILINE)
+        if linea:
+            ruta = Path(linea.group(1).replace("$HOME", str(Path.home())))
+            # "$HOME/" significa que no hay carpeta de descargas configurada.
+            if ruta.is_absolute() and ruta != Path.home():
+                return ruta
     return Path.home() / "Downloads"
 
 

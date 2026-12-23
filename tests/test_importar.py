@@ -2,6 +2,7 @@ import gzip
 import io
 import json
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -396,6 +397,7 @@ def var_www_enlazado(tmp_path):
     return tmp_path
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="script de shell del servidor")
 def test_descubrir_entra_en_var_www_enlazado(var_www_enlazado):
     www = var_www_enlazado / "www"
     script = im._DESCUBRIR_SCRIPT.replace("/var/www /home", str(www))
@@ -414,6 +416,7 @@ def test_descubrir_avisa_si_hay_wordops(var_www_enlazado):
     assert salida.splitlines()[0] == "WORDOPS"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="script de shell del servidor")
 def test_exportar_entra_en_un_home_enlazado(var_www_enlazado):
     salida = _ejecutar_sh(cli._EXPORTAR_REMOTE_SCRIPT, var_www_enlazado / "www")
     assert f"{var_www_enlazado}/www/sitio.com/htdocs" in salida

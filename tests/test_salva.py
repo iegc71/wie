@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
@@ -143,6 +144,7 @@ def test_se_recomienda_el_volumen_aparte_y_luego_el_predeterminado():
     assert actual == ["/var/www/wie-salvas", "/mnt/data/wie-salvas"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
 def test_destino_dentro_de_un_sitio_se_rechaza(tmp_path):
     raiz = tmp_path / "a.com" / "htdocs"
     raiz.mkdir(parents=True)
@@ -172,6 +174,7 @@ def etc(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
 def test_la_clave_se_crea_una_sola_vez(etc):
     assert srv.asegurar_clave("", [str(etc / "repos")]) is True
     primera = srv.CLAVE.read_text()

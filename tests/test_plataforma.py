@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from wie.cli import _close_control_master, _ssh_options  # antes que wie.importar
 import wie.importar as im
 import wie.plataforma as plataforma
-from wie.cli import _close_control_master, _ssh_options
 
 
 def _como(monkeypatch, windows=False, macos=False):
@@ -39,19 +39,14 @@ def test_en_windows_no_se_llama_a_ssh_para_cerrar(monkeypatch, tmp_path):
     assert not llamadas and not carpeta.exists()
 
 
-def test_descargas_en_linux_respeta_la_carpeta_del_escritorio(monkeypatch):
+def test_descargas_en_linux_respeta_la_carpeta_del_escritorio(monkeypatch, tmp_path):
     _como(monkeypatch)
-    monkeypatch.setattr(plataforma.shutil, "which", lambda n: "/usr/bin/xdg-user-dir")
-    destino = Path.home() / "Descargas"
-    monkeypatch.setattr(
-        plataforma.subprocess, "run",
-        lambda *a, **k: subprocess.CompletedProcess(a, 0, f"{destino}\n", ""),
-    )
-    assert plataforma.carpeta_descargas() == destino
-    monkeypatch.setattr(
-        plataforma.subprocess, "run",
-        lambda *a, **k: subprocess.CompletedProcess(a, 0, f"{Path.home()}\n", ""),
-    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "user-dirs.dirs"
+    assert plataforma.carpeta_descargas() == Path.home() / "Downloads"
+    config.write_text('XDG_DOWNLOAD_DIR="$HOME/Descargas"\n', encoding="utf-8")
+    assert plataforma.carpeta_descargas() == Path.home() / "Descargas"
+    config.write_text('XDG_DOWNLOAD_DIR="$HOME/"\n', encoding="utf-8")
     assert plataforma.carpeta_descargas() == Path.home() / "Downloads"
 
 
