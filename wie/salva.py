@@ -374,7 +374,7 @@ def programar(
     identity: Path | None = _IDENTIDAD,
     port: int | None = _PUERTO,
     sitio: list[str] = typer.Option([], "--sitio", help="Sitio a salvar (repetible); si falta, se pregunta."),
-    destino: str | None = typer.Option(None, "--destino", help="Carpeta del VPS para las salvas."),
+    destino: str | None = typer.Option(None, "--dest", "--destino", help="Carpeta del VPS para las salvas."),
     hora: str | None = typer.Option(None, "--hora", help="Hora de la salva diaria (HH:MM, hora del servidor)."),
     as_json: bool = _JSON,
 ) -> None:

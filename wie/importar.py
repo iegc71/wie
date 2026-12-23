@@ -1,4 +1,4 @@
-"""`wie importar`: lleva el zip de `wie exportar` a un VPS con WordPress limpio.
+"""`wie import`: lleva el zip de `wie export` a un VPS con WordPress limpio.
 
 Fases (ver docs/caso-01.md, «Diseño de `wie importar`»):
 A. Comprobar el zip en el Mac (solo lectura).
@@ -161,7 +161,7 @@ class _Gunzip:
             if not self.d.eof:
                 raise _ImportarError(
                     "el respaldo tiene un .gz cortado (falta su final). "
-                    "Vuelve a exportar con `wie exportar`."
+                    "Vuelve a exportar con `wie export`."
                 )
             return
         while chunk:
@@ -284,7 +284,7 @@ def _escanear_sql(zf: zipfile.ZipFile, info: zipfile.ZipInfo, prefix: str, aviso
 
 
 def _verificar_respaldo(zip_path: Path, progress=None) -> Respaldo:
-    """Comprueba el zip de `wie exportar` de punta a punta (CRC, gzip, tar y SQL)."""
+    """Comprueba el zip de `wie export` de punta a punta (CRC, gzip, tar y SQL)."""
     try:
         zf = zipfile.ZipFile(zip_path)
     except (zipfile.BadZipFile, OSError) as exc:
@@ -298,10 +298,10 @@ def _verificar_respaldo(zip_path: Path, progress=None) -> Respaldo:
             if len(sqls) != 1:
                 raise _ImportarError(
                     "el zip debe tener una sola base de datos (.sql o .sql.gz) en su raíz; "
-                    f"tiene {len(sqls)}. Usa el zip que crea `wie exportar`."
+                    f"tiene {len(sqls)}. Usa el zip que crea `wie export`."
                 )
             if "wp-config.php" not in nombres:
-                raise _ImportarError("al zip le falta wp-config.php. Usa el zip que crea `wie exportar`.")
+                raise _ImportarError("al zip le falta wp-config.php. Usa el zip que crea `wie export`.")
             tar_info = zf.getinfo("wp-content.tar.gz") if "wp-content.tar.gz" in nombres else None
             sueltos = [i for i in infos if i.filename.startswith("wp-content/")]
             if tar_info is None and not sueltos:
@@ -389,7 +389,7 @@ def _verificar_respaldo(zip_path: Path, progress=None) -> Respaldo:
         raise
     except (zipfile.BadZipFile, EOFError, OSError, zlib.error) as exc:
         raise _ImportarError(
-            f"el respaldo está dañado ({exc}). Vuelve a exportar con `wie exportar`."
+            f"el respaldo está dañado ({exc}). Vuelve a exportar con `wie export`."
         ) from exc
 
 
@@ -1433,22 +1433,23 @@ _AVISOS_INICIALES = [
 ]
 
 
-@app.command("importar")
+@app.command("importar", hidden=True)
+@app.command("import")
 def importar_command(
     zip_path: Path | None = typer.Argument(
-        None, help="Zip del respaldo creado por `wie exportar` (p. ej. ~/Downloads/sitio.com.zip)."
+        None, help="Zip del respaldo creado por `wie export` (p. ej. ~/Downloads/sitio.com.zip)."
     ),
     servidor: str | None = typer.Argument(
         None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."
     ),
     identity: Path | None = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
     port: int | None = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
-    dominio: str | None = typer.Option(None, "-d", "--dominio", help="Dominio del sitio en el VPS."),
+    dominio: str | None = typer.Option(None, "-d", "--domain", "--dominio", help="Dominio del sitio en el VPS."),
     as_json: bool = typer.Option(
         False, "--json", help="Solo comprueba y devuelve el plan en JSON; nunca cambia nada."
     ),
 ) -> None:
-    """Importa el zip de `wie exportar` en un VPS con un WordPress limpio, por SSH.
+    """Importa el zip de `wie export` en un VPS con un WordPress limpio, por SSH.
 
     Comprueba primero el zip y el VPS en solo lectura, pregunta el prefijo de
     tablas y si quieres un administrador nuevo, y con UNA confirmación
@@ -1472,13 +1473,13 @@ def importar_command(
         if as_json:
             fallar(
                 f"no existe el fichero '{zip_path}'." if zip_path else
-                "falta el zip: wie importar <zip> <usuario@IP> --dominio <dominio> --json"
+                "falta el zip: wie import <zip> <usuario@IP> --domain <dominio> --json"
             )
         if zip_path is not None:
             _error_echo(f"Error: no existe el fichero '{zip_path}'.")
         try:
             valor = _preguntar(
-                "Ruta del zip del respaldo (el que creó `wie exportar`; vacío para salir)",
+                "Ruta del zip del respaldo (el que creó `wie export`; vacío para salir)",
                 default="", show_default=False,
             ).strip()
         except typer.Abort:
@@ -1599,7 +1600,7 @@ def _preparar_plan(
         else:
             elegido = candidatos[0] if len(candidatos) == 1 else None
         if elegido is None:
-            raise _ImportarError("indica --dominio con el sitio del VPS donde importar.")
+            raise _ImportarError("indica --domain con el sitio del VPS donde importar.")
     else:
         elegido = _elegir_sitio(candidatos, dominio)
         if elegido is None:
@@ -1613,7 +1614,7 @@ def _preparar_plan(
             dominio = propuesto
         while not dominio or not _DOMINIO_RE.match(dominio):
             if as_json:
-                raise _ImportarError("indica --dominio: la ruta del sitio no revela el dominio.")
+                raise _ImportarError("indica --domain: la ruta del sitio no revela el dominio.")
             try:
                 dominio = _preguntar(
                     f"Dominio del sitio [{propuesto}]" if propuesto else "Dominio del sitio",

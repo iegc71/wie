@@ -23,7 +23,7 @@
       "tests/test_cli.py",
       "tests/test_importar.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E1-T10",

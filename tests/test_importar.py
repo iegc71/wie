@@ -347,7 +347,7 @@ def test_dns_no_apunta_explica_el_registro_a(monkeypatch, capsys):
 
 
 def test_importar_aparece_en_la_ayuda():
-    assert "importar" in runner.invoke(app, ["help"]).output
+    assert "import" in runner.invoke(app, ["help"]).output
 
 
 def test_importar_json_sin_zip_da_error_json():

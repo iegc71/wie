@@ -1,6 +1,7 @@
 import gzip
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -8,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 import wie.cli as cli
@@ -42,8 +44,70 @@ def test_help_command_lists_commands():
     result = runner.invoke(app, ["help"])
     assert result.exit_code == 0
     assert "help" in result.output
-    assert "como-migrar" in result.output
-    assert "exportar" in result.output
+    assert "migration-guide" in result.output
+    assert "export" in result.output
+
+
+# --- Comandos en inglés ----------------------------------------------------
+
+
+NOMBRES_NUEVOS = ("export", "import", "migration-guide")
+NOMBRES_VIEJOS = ("exportar", "importar", "como-migrar")
+
+
+@pytest.mark.parametrize("args", [["--help"], ["help"]])
+def test_la_ayuda_muestra_solo_los_nombres_en_ingles(args):
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    salida = re.sub(r"\x1b\[[0-9;]*m", "", result.output)  # en CI la ayuda lleva color
+    # Primera columna del listado; «importar» suelto en una descripción es el verbo.
+    listados = set(re.findall(r"^[│|] ([a-z-]+)\s", salida, re.MULTILINE))
+    assert set(NOMBRES_NUEVOS) <= listados
+    assert not set(NOMBRES_VIEJOS) & listados
+    for nombre in NOMBRES_VIEJOS:
+        assert f"wie {nombre}" not in salida
+
+
+@pytest.mark.parametrize(
+    "viejo, nuevo, args",
+    [
+        ("como-migrar", "migration-guide", []),
+        ("como-migrar", "migration-guide", ["--json"]),
+        ("exportar", "export", ["--json"]),
+        ("exportar", "export", ["user@host;id"]),
+        ("importar", "import", ["--json"]),
+    ],
+)
+def test_el_nombre_viejo_se_comporta_igual(viejo, nuevo, args):
+    antes = runner.invoke(app, [viejo, *args])
+    ahora = runner.invoke(app, [nuevo, *args])
+    assert (ahora.exit_code, ahora.output) == (antes.exit_code, antes.output)
+
+
+def test_el_error_de_import_nombra_el_comando_y_la_opcion_nuevos():
+    result = runner.invoke(app, ["import", "--json"])
+    data = json.loads(result.output)
+    assert data["command"] == "importar"  # la clave de --json no cambia
+    assert "wie import <zip> <usuario@IP> --domain <dominio> --json" in data["error"]
+
+
+def _parametros(orden, args):
+    """Lo que recibiría la función de `orden` con esos argumentos, sin ejecutarla."""
+    comando = typer.main.get_command(app)
+    for nombre in orden:
+        comando = comando.commands[nombre]
+    return comando.make_context(orden[-1], list(args)).params
+
+
+@pytest.mark.parametrize("opcion", ["-d", "--domain", "--dominio"])
+def test_import_acepta_domain_y_dominio(opcion):
+    assert _parametros(["import"], [opcion, "ejemplo.com"])["dominio"] == "ejemplo.com"
+
+
+@pytest.mark.parametrize("opcion", ["--dest", "--destino"])
+def test_la_carpeta_de_las_salvas_acepta_dest_y_destino(opcion):
+    params = _parametros(["salva", "programar"], [opcion, "/mnt/salvas"])
+    assert params["destino"] == "/mnt/salvas"
 
 
 def test_como_migrar_explica_el_respaldo():
@@ -828,9 +892,9 @@ def test_exportar_sin_servidor_explica_la_estructura():
     result = runner.invoke(app, ["exportar"])
     assert result.exit_code == 1
     assert "Missing argument" not in result.output
-    assert "wie exportar <usuario@host|alias> [-i clave] [-p puerto]" in result.output
-    assert "wie exportar usuario@mi-servidor -i ~/.ssh/mi-clave.key -p 19199" in result.output
-    assert "wie exportar mi-alias-ssh" in result.output
+    assert "wie export <usuario@host|alias> [-i clave] [-p puerto]" in result.output
+    assert "wie export usuario@mi-servidor -i ~/.ssh/mi-clave.key -p 19199" in result.output
+    assert "wie export mi-alias-ssh" in result.output
 
 
 def test_exportar_sin_servidor_json():
@@ -839,7 +903,7 @@ def test_exportar_sin_servidor_json():
     data = json.loads(result.output)
     assert data["command"] == "exportar"
     assert "Falta el destino SSH" in data["error"]
-    assert data["examples"][0].startswith("wie exportar usuario@mi-servidor")
+    assert data["examples"][0].startswith("wie export usuario@mi-servidor")
 
 
 def test_exportar_no_deja_temporal_local(monkeypatch, tmp_path):

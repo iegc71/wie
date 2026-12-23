@@ -123,19 +123,19 @@ def _preguntar(
 COMMANDS: list[tuple[str, str, str]] = [
     ("help", "Muestra esta ayuda con comandos y ejemplos", "wie help"),
     (
-        "como-migrar",
+        "migration-guide",
         "Explica cómo preparar el respaldo (wp-config.php, wp-content y BD) para importar",
-        "wie como-migrar",
+        "wie migration-guide",
     ),
     (
-        "exportar",
+        "export",
         "Descubre por SSH los sitios WordPress de un servidor y los lista para elegir",
-        "wie exportar usuario@servidor -i ~/.ssh/clave.key -p 22",
+        "wie export usuario@servidor -i ~/.ssh/clave.key -p 22",
     ),
     (
-        "importar",
-        "Importa el zip de exportar en un VPS con WordPress limpio (prefijo, URL, cachés, Redis y DNS)",
-        "wie importar ~/Downloads/sitio.com.zip usuario@IP -i ~/.ssh/clave.key --dominio sitio.com",
+        "import",
+        "Importa el zip de export en un VPS con WordPress limpio (prefijo, URL, cachés, Redis y DNS)",
+        "wie import ~/Downloads/sitio.com.zip usuario@IP -i ~/.ssh/clave.key --domain sitio.com",
     ),
     (
         "salva",
@@ -236,7 +236,8 @@ def help_command() -> None:
     console.print("Usa [bold]wie <comando> --help[/bold] para ver las opciones de cada uno.")
 
 
-@app.command("como-migrar")
+@app.command("como-migrar", hidden=True)
+@app.command("migration-guide")
 def como_migrar_command(
     as_json: bool = typer.Option(
         False,
@@ -1257,7 +1258,8 @@ def _download_pieces(
         _add_to_site_zip(dest_zip, local_db, "respaldo.sql.gz")
         _add_to_site_zip(dest_zip, local_config, "wp-config.php")
 
-@app.command("exportar")
+@app.command("exportar", hidden=True)
+@app.command("export")
 def exportar_command(
     servidor: str | None = typer.Argument(
         None,
@@ -1293,9 +1295,9 @@ def exportar_command(
     """
     if not servidor:
         examples = [
-            "wie exportar usuario@mi-servidor -i ~/.ssh/mi-clave.key -p 19199",
-            "wie exportar mi-alias-ssh",
-            "wie exportar usuario@mi-servidor --json",
+            "wie export usuario@mi-servidor -i ~/.ssh/mi-clave.key -p 19199",
+            "wie export mi-alias-ssh",
+            "wie export usuario@mi-servidor --json",
         ]
         if as_json:
             typer.echo(
@@ -1304,7 +1306,7 @@ def exportar_command(
                         "command": "exportar",
                         "error": (
                             "Falta el destino SSH. Estructura correcta: "
-                            "wie exportar <usuario@host|alias> [-i clave] [-p puerto] [--json]"
+                            "wie export <usuario@host|alias> [-i clave] [-p puerto] [--json]"
                         ),
                         "examples": examples,
                     },
@@ -1315,13 +1317,13 @@ def exportar_command(
         else:
             _error_echo("Error: falta el destino SSH (servidor).", err=True)
             _secundario_echo(
-                "Estructura correcta: wie exportar <usuario@host|alias> [-i clave] [-p puerto] [--json]",
+                "Estructura correcta: wie export <usuario@host|alias> [-i clave] [-p puerto] [--json]",
                 err=True,
             )
             _secundario_echo("Ejemplos:", err=True)
             for example in examples:
                 _secundario_echo(f"  {example}", err=True)
-            _secundario_echo("Usa `wie exportar --help` para ver todas las opciones.", err=True)
+            _secundario_echo("Usa `wie export --help` para ver todas las opciones.", err=True)
         raise typer.Exit(code=1)
     if not _SSH_TARGET_RE.match(servidor):
         _error_echo(
@@ -1486,7 +1488,7 @@ def exportar_command(
         console.print(table)
         selected = _prompt_site_selection(candidates)
         if selected is None:
-            _aviso_echo("Sin selección: no se ha exportado nada. Vuelve a ejecutar `wie exportar` cuando quieras elegir un sitio.")
+            _aviso_echo("Sin selección: no se ha exportado nada. Vuelve a ejecutar `wie export` cuando quieras elegir un sitio.")
             raise typer.Exit(code=2)
         _texto_echo(
             f'Sitio seleccionado: "{_candidate_display(selected)}" ({selected["path"]}). '
@@ -1606,7 +1608,7 @@ def exportar_command(
         raise typer.Exit(code=2)
 
 
-# Registra `wie importar` (módulo aparte; reutiliza los helpers de arriba).
+# Registra `wie import` (módulo aparte; reutiliza los helpers de arriba).
 from wie import importar as _importar  # noqa: E402,F401
 # `wie salva` usa los helpers de importar: se registra después.
 from wie import salva as _salva  # noqa: E402,F401

@@ -17,17 +17,20 @@ Comandos que ya funcionan:
 |---|---|
 | `wie --version` | Muestra la versión. |
 | `wie help` | Lista los comandos con descripción y ejemplos. |
-| `wie como-migrar` | Explica, paso a paso, cómo preparar a mano el respaldo (wp-config.php + wp-content + base de datos) y cómo juntarlo en un zip. |
-| `wie exportar <servidor>` | Descubre por SSH los WordPress de un servidor, eliges uno y descarga su respaldo en un zip con el nombre del sitio. |
+| `wie migration-guide` | Explica, paso a paso, cómo preparar a mano el respaldo (wp-config.php + wp-content + base de datos) y cómo juntarlo en un zip. |
+| `wie export <servidor>` | Descubre por SSH los WordPress de un servidor, eliges uno y descarga su respaldo en un zip con el nombre del sitio. |
 | `wie salva <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
-| `wie importar <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
+| `wie import <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 
 Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): revisar un
 sitio, vaciar sus cachés, actualizarlo, limpiar la base de datos, SSL, PHP,
-rescate, ficheros, copia en Local, salvas externas e informe. Los comandos
-pasarán a llamarse en inglés; los nombres actuales seguirán funcionando.
+rescate, ficheros, copia en Local, salvas externas e informe.
 
-`wie importar` está probado de punta a punta con un VPS simulado en local. En
+Los comandos están pasando a llamarse en inglés (`wie salva` todavía no). Los
+nombres anteriores (`exportar`, `importar`, `como-migrar` y las opciones
+`--dominio` y `--destino`) siguen funcionando.
+
+`wie import` está probado de punta a punta con un VPS simulado en local. En
 un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
 
 ## Instalación
@@ -38,11 +41,11 @@ un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
 | Sistema | Estado |
 |---|---|
 | macOS | Usado en real; tests en cada cambio. |
-| Linux | Probado en cada cambio sobre Ubuntu: `salva`, `exportar` e `importar` de punta a punta. |
+| Linux | Probado en cada cambio sobre Ubuntu: `salva`, `export` e `import` de punta a punta. |
 | Windows (nativo) | Los tests del programa pasan en cada cambio; **todavía no se ha probado contra un servidor real**. Exige la clave SSH en `ssh-agent`. |
 | Windows con WSL2 | Es un Linux; sin probar aparte. |
 
-Hace falta Git, [uv](https://docs.astral.sh/uv/) y OpenSSH. `wie importar`
+Hace falta Git, [uv](https://docs.astral.sh/uv/) y OpenSSH. `wie import`
 usa además `curl`; `dig` es opcional (sin él, el DNS se consulta por HTTPS).
 Python 3.11+ es obligatorio; si no lo tienes, uv lo descarga.
 
@@ -138,7 +141,7 @@ La clave de las salvas se guarda en el Administrador de credenciales.
    chmod 600 ~/.ssh/mi-clave
    ```
 
-Para que los zip de `wie exportar` queden en Windows, cuando pregunte dónde
+Para que los zip de `wie export` queden en Windows, cuando pregunte dónde
 guardar escribe `/mnt/c/Users/TU_USUARIO/Downloads`.
 
 ### La clave de las salvas
@@ -166,8 +169,8 @@ uv tool uninstall wie            # desinstalar
 
 | Comando | Qué necesita el servidor |
 |---|---|
-| `wie exportar` | Acceso SSH. WP-CLI es opcional (hay vía nativa con `mysqldump`). |
-| `wie importar` | Acceso SSH, WordPress limpio, WP-CLI, `tar` y `gzip`. |
+| `wie export` | Acceso SSH. WP-CLI es opcional (hay vía nativa con `mysqldump`). |
+| `wie import` | Acceso SSH, WordPress limpio, WP-CLI, `tar` y `gzip`. |
 | `wie salva` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
 
 ### Para desarrollar
@@ -179,7 +182,7 @@ uv pip install -e ".[dev]"
 pytest
 ```
 
-## `wie como-migrar`
+## `wie migration-guide`
 
 Imprime la guía para preparar el respaldo antes de importar un sitio:
 dónde suele estar `wp-config.php` (en la raíz del sitio o justo fuera de la
@@ -188,19 +191,19 @@ exportar la base de datos y juntar las tres piezas en un único zip con el
 nombre del sitio. Con `--json` devuelve la misma guía en JSON estable.
 
 ```bash
-wie como-migrar
-wie como-migrar --json
+wie migration-guide
+wie migration-guide --json
 ```
 
-## `wie exportar`
+## `wie export`
 
 Descarga el respaldo de un sitio WordPress desde un servidor con SSH
 (shared hosting o VPS), sin tener que dar el dominio de antemano:
 
 ```bash
-wie exportar usuario@mi-servidor -i ~/.ssh/mi-clave.key -p 19199
-wie exportar mi-alias-ssh            # alias de ~/.ssh/config
-wie exportar usuario@mi-servidor --json   # solo descubrimiento, en JSON
+wie export usuario@mi-servidor -i ~/.ssh/mi-clave.key -p 19199
+wie export mi-alias-ssh            # alias de ~/.ssh/config
+wie export usuario@mi-servidor --json   # solo descubrimiento, en JSON
 ```
 
 Flujo interactivo:
@@ -243,15 +246,15 @@ no hay ANSI y `--json` no se ensucia.
 > El zip contiene `wp-config.php` y la base de datos: contiene secretos.
 > Guárdalo en un lugar seguro; no lo subas a git ni lo compartas.
 
-## `wie importar`
+## `wie import`
 
-Lleva el zip de `wie exportar` a un VPS por SSH, sobre un WordPress recién
+Lleva el zip de `wie export` a un VPS por SSH, sobre un WordPress recién
 instalado, y sustituye su `wp-content` y su base de datos:
 
 ```bash
-wie importar ~/Downloads/ejemplo.com.zip usuario@IP -i ~/.ssh/mi-clave -d ejemplo.com
-wie importar                         # pregunta lo que falte
-wie importar ejemplo.com.zip mi-alias-ssh -d ejemplo.com --json   # solo el plan
+wie import ~/Downloads/ejemplo.com.zip usuario@IP -i ~/.ssh/mi-clave -d ejemplo.com
+wie import                         # pregunta lo que falte
+wie import ejemplo.com.zip mi-alias-ssh -d ejemplo.com --json   # solo el plan
 ```
 
 Antes de empezar, el VPS necesita:
@@ -354,10 +357,10 @@ Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
 
 ## Principios
 
-- **Solo lectura** por defecto. Solo escriben `wie importar` (en el VPS de
+- **Solo lectura** por defecto. Solo escriben `wie import` (en el VPS de
   destino) y `wie salva` (en tu VPS), siempre tras tu confirmación. Nunca se
   escribe en el sitio origen.
-- Nada se borra sin respaldo: `wie importar` y `wie salva restaurar` guardan
+- Nada se borra sin respaldo: `wie import` y `wie salva restaurar` guardan
   antes el estado actual. «Limpiar» consiste en no copiar algo al sitio
   reconstruido.
 - **Sin secretos en la salida**: nunca se leen ni se muestran credenciales
