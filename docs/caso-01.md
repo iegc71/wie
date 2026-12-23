@@ -110,7 +110,7 @@ De cada candidato se muestra dominio, ruta y versión de WordPress (si se puede 
 ### «Connection closed by ...» al conectar tras añadir el paso previo (19:xx)
 
 - Síntoma: con el paso de autenticación «Buscando sitios...», la conexión
-  previa moría con `Connection closed by 216.183.246.223 port 19199` antes
+  previa moría con `Connection closed by <IP del hosting> port 19199` antes
   de escanear, aunque el descubrimiento directo había funcionado.
 - Causas probables (sin confirmar aún contra el servidor):
   1. El comando previo era `true`, un binario externo; en shells limitados
