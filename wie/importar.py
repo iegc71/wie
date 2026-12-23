@@ -1407,6 +1407,7 @@ def _revertir(remoto: _Remoto, plan: Plan, estado: _Estado) -> None:
 _FALLOS_WEB = (
     b"Error establishing a database connection",
     b"There has been a critical error",
+    "Ha habido un error crítico".encode(),
     b"Fatal error",
 )
 
