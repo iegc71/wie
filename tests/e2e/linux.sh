@@ -71,7 +71,8 @@ for sitio in prueba destino; do
   sudo mkdir -p "/var/www/$sitio.test/conf/nginx"
   sudo cp -a "$temporal" "/var/www/$sitio.test/htdocs"
   sudo mv "/var/www/$sitio.test/htdocs/wp-config.php" "/var/www/$sitio.test/wp-config.php"
-  sudo chown -R www-data:www-data "/var/www/$sitio.test/htdocs" "/var/www/$sitio.test/wp-config.php"
+  # Como en WordOps: toda la carpeta del sitio es de www-data.
+  sudo chown -R www-data:www-data "/var/www/$sitio.test"
 done
 ORIGEN="$HOME/domains/origen.test/public_html"
 ls -ld "$HOME" "$HOME"/domains 2>&1 || true
@@ -149,6 +150,7 @@ paso "importar en un WordPress limpio"
 # Respuestas: prefijo nuevo, sin administrador, confirmar, DNS opción 1, borrar el respaldo.
 printf 'ci7x_\nn\ns\n1\ns\n' | wie importar "$ZIP" "$DESTINO" -i "$CLAVE" -d destino.test 2>&1 | tee importar.log
 grep -q "El sitio responde" importar.log
+grep -q "origen.test → destino.test" importar.log
 wpd() { sudo -u www-data wp --path=/var/www/destino.test/htdocs "$@"; }
 [ "$(wpd config get table_prefix)" = ci7x_ ]
 [ "$(wpd option get siteurl)" = "http://destino.test" ]
