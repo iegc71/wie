@@ -44,6 +44,21 @@ Guías para programar las funciones que faltan. Están escritas para un modelo d
 11. Todo valor que entra en un script de shell pasa por `shlex.quote`. Todo lo que llega del servidor pasa por `limpio` antes de mostrarse.
 12. Si la guía no coincide con el código, o falta un dato, **para y pregunta**. Los números de línea son del commit `f1e2703`: si no cuadran, busca por nombre.
 
+## Decisiones tomadas al programar
+
+Completan las guías. Si una guía dice otra cosa, manda esto.
+
+- **Qué sitio se abre.** `abrir_sitio` nunca acepta sin preguntar un dominio parecido ni repetido. La lista solo admite un número o una ruta completa. Si la ruta no revela el dominio (cPanel), manda el `home` de WordPress. Usa siempre `s.dominio`, no lo que escribió el usuario.
+- **Dominio guardado más otro `[sitio]`:** error antes de conectar.
+- **`sites.json`:** si está dañado, se avisa y no se toca. Una entrada no válida se conserva hasta `wie sites forget`.
+- **`--json`:** no pregunta nada, tampoco si falla la conexión. Los avisos van por stderr.
+- **`limpio` se aplica al mostrar**, no al crear el `Hallazgo`: un comando con `--json` debe limpiar también los campos.
+- **`anotar` escribe el resumen tal cual:** quien la llama no le pasa claves, correos ni nombres de usuarios.
+- **`WIE_JSON `** se busca en cualquier punto de la línea: usa `Sitio.php`, no lo leas a mano.
+- **Constantes con `wp config get`:** una verdadera da `1` en WP-CLI 2.12 y `true` en 3.0.1; una falsa, una línea vacía o `false`.
+- **Multisitio:** si WordPress no responde, se mira la constante `MULTISITE`. Si no se puede saber, los comandos que escriben se niegan.
+- **Importaciones:** cada módulo nuevo y cada fichero de tests debe poder cargarse el primero. Importa el módulo (`from wie import salva`), no sus nombres, cuando haya un ciclo.
+
 ## Con subagentes
 
 En Claude Code, `/wie-build` sigue estas reglas con dos subagentes. Acepta una guía (`/wie-build 01`), una tarea (`/wie-build E1-T3`) un número de tareas (`/wie-build 3`) o `todo`, que no para entre guías.
