@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from wie.cli import _close_control_master, _ssh_options  # antes que wie.importar
+import wie.domain as dom
 import wie.importar as im
 import wie.plataforma as plataforma
 
@@ -93,8 +94,8 @@ def test_dns_por_https_cuando_no_hay_dig(monkeypatch):
         return io.BytesIO(json.dumps(respuesta).encode())
 
     monkeypatch.setattr(im.subprocess, "run", sin_dig)
-    monkeypatch.setattr(im.urllib.request, "urlopen", abrir)
-    assert im._resolver("dns.com", "NS") == ["ns1.dns.com"]
+    monkeypatch.setattr(dom.urllib.request, "urlopen", abrir)
+    assert dom._resolver("dns.com", "NS") == ["ns1.dns.com"]
     assert "name=dns.com&type=NS" in pedidas[0]
 
 

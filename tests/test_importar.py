@@ -1,6 +1,7 @@
 import gzip
 import io
 import json
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -12,6 +13,7 @@ from typer.testing import CliRunner
 
 import wie.cli as cli
 import wie.importar as im
+from falsos import RemotoFalso, respuestas
 from wie.cli import app
 
 runner = CliRunner()
@@ -181,22 +183,6 @@ def test_carpeta_respaldos_fuera_de_la_web():
 # --- Remoto falso: administrador, Redis y carga ---------------------------
 
 
-class _RemotoFalso(im._Remoto):
-    def __init__(self, reglas):
-        super().__init__("u@vps", [])
-        self.reglas = reglas
-        self.llamadas = []
-
-    def run(self, script, *, entrada=None, como_dueno=True, sitio=True, timeout=None):
-        self.llamadas.append((script, entrada))
-        for patron, codigo, salida in self.reglas:
-            if patron in script:
-                if callable(salida):
-                    salida = salida()
-                return subprocess.CompletedProcess([], codigo, salida, "")
-        return subprocess.CompletedProcess([], 0, "", "")
-
-
 def _plan(**kw):
     base = dict(
         domain="destino.com", root="/var/www/destino.com/htdocs", cfg="/var/www/destino.com/wp-config.php",
@@ -210,14 +196,8 @@ def _plan(**kw):
     return im.Plan(**base)
 
 
-def _respuestas(monkeypatch, *valores):
-    cola = list(valores)
-    monkeypatch.setattr(im, "_preguntar", lambda *a, **k: cola.pop(0))
-    return cola
-
-
 def test_admin_nuevo_con_la_clave_por_stdin(monkeypatch):
-    remoto = _RemotoFalso([("user get nuevo", 1, ""), ("user get n@destino.com", 1, "")])
+    remoto = RemotoFalso([("user get nuevo", 1, ""), ("user get n@destino.com", 1, "")])
     assert im._crear_admin(remoto, _plan()) == "creado"
     script, entrada = remoto.llamadas[-1]
     assert "user create nuevo n@destino.com --role=administrator --prompt=user_pass" in script
@@ -226,8 +206,8 @@ def test_admin_nuevo_con_la_clave_por_stdin(monkeypatch):
 
 
 def test_admin_existente_sobrescribe_clave_y_rol(monkeypatch):
-    _respuestas(monkeypatch, "s", "s")
-    remoto = _RemotoFalso([("user get nuevo", 0, "editor")])
+    respuestas(monkeypatch, "s", "s")
+    remoto = RemotoFalso([("user get nuevo", 0, "editor")])
     assert im._crear_admin(remoto, _plan()) == "clave actualizada y rol de administrador"
     scripts = [s for s, _ in remoto.llamadas]
     assert any("user update nuevo --prompt=user_pass" in s for s in scripts)
@@ -235,21 +215,21 @@ def test_admin_existente_sobrescribe_clave_y_rol(monkeypatch):
 
 
 def test_admin_existente_sin_sobrescribir(monkeypatch):
-    _respuestas(monkeypatch, "n")
-    remoto = _RemotoFalso([("user get nuevo", 0, "administrator")])
+    respuestas(monkeypatch, "n")
+    remoto = RemotoFalso([("user get nuevo", 0, "administrator")])
     assert im._crear_admin(remoto, _plan()) == "existente, sin cambios"
     assert not any("user update" in s for s, _ in remoto.llamadas)
 
 
 def test_admin_email_de_otro_usuario_pide_otro(monkeypatch):
-    _respuestas(monkeypatch, "otro@destino.com")
+    respuestas(monkeypatch, "otro@destino.com")
     estado = {"veces": 0}
 
     def email_ocupado():
         estado["veces"] += 1
         return "otrousuario"
 
-    remoto = _RemotoFalso([
+    remoto = RemotoFalso([
         ("user get nuevo", 1, ""),
         ("user get n@destino.com", 0, email_ocupado),
         ("user get otro@destino.com", 1, ""),
@@ -265,7 +245,7 @@ def test_redis_persistente_entre_procesos():
     def escribe():
         return "EXT"
 
-    remoto = _RemotoFalso([("wp_cache_set", 0, escribe)])
+    remoto = RemotoFalso([("wp_cache_set", 0, escribe)])
     original = remoto.run
 
     def run(script, **kw):
@@ -280,15 +260,15 @@ def test_redis_persistente_entre_procesos():
 
 
 def test_redis_sin_cache_externa_y_sin_persistir():
-    assert im._probar_redis(_RemotoFalso([("wp_cache_set", 0, "NO")]))[0] == "no_usa"
-    remoto = _RemotoFalso([("wp_cache_set", 0, "EXT"), ("wp_cache_get", 0, "")])
+    assert im._probar_redis(RemotoFalso([("wp_cache_set", 0, "NO")]))[0] == "no_usa"
+    remoto = RemotoFalso([("wp_cache_set", 0, "EXT"), ("wp_cache_get", 0, "")])
     assert im._probar_redis(remoto)[0] == "sin_persistir"
 
 
 def test_carga_rota_desactiva_dropins(monkeypatch):
-    _respuestas(monkeypatch, "s")
+    respuestas(monkeypatch, "s")
     cargas = iter(["", "WIE_CARGA_OK"])
-    remoto = _RemotoFalso([
+    remoto = RemotoFalso([
         ("advanced-cache.php", 0, "WIE\tobject-cache.php\tlitespeed\n"),
         ("WIE_CARGA_OK", 0, lambda: next(cargas)),
     ])
@@ -298,8 +278,8 @@ def test_carga_rota_desactiva_dropins(monkeypatch):
 
 
 def test_carga_rota_sin_desactivar_falla(monkeypatch):
-    _respuestas(monkeypatch, "n")
-    remoto = _RemotoFalso([
+    respuestas(monkeypatch, "n")
+    remoto = RemotoFalso([
         ("advanced-cache.php", 0, "WIE\tobject-cache.php\tlitespeed\n"),
         ("WIE_CARGA_OK", 1, ""),
     ])
@@ -313,7 +293,7 @@ def test_detalle_prefiere_el_error_real():
     assert "Fatal error" in im._detalle(r) and "theme or plugin" not in im._detalle(r)
 
 
-# --- Validación y DNS -----------------------------------------------------
+# --- Validación -----------------------------------------------------
 
 
 def test_probar_web_detecta_error_de_bd(monkeypatch):
@@ -325,22 +305,6 @@ def test_probar_web_detecta_error_de_bd(monkeypatch):
     monkeypatch.setattr(im.subprocess, "run", curl)
     bien, notas = im._probar_web("destino.com", "1.2.3.4")
     assert bien and "Error establishing" in notas[0] and notas[1] == "http: 301"
-
-
-def test_dns_apunta_y_cloudflare(monkeypatch):
-    monkeypatch.setattr(im, "_resolver", lambda n, t="A": ["1.2.3.4"])
-    assert all(v["apunta"] for v in im._evaluar_dns("d.com", "1.2.3.4").values())
-    monkeypatch.setattr(im, "_resolver", lambda n, t="A": ["104.21.3.4"])
-    assert im._evaluar_dns("d.com", "1.2.3.4")["d.com"]["cloudflare"]
-
-
-def test_dns_no_apunta_explica_el_registro_a(monkeypatch, capsys):
-    monkeypatch.setattr(im, "_resolver", lambda n, t="A": ["ns1.proveedor.com"] if t == "NS" else ["9.9.9.9"])
-    _respuestas(monkeypatch, "1")
-    im._explicar_dns("d.com", "1.2.3.4", im._evaluar_dns("d.com", "1.2.3.4"))
-    salida = capsys.readouterr().out
-    assert "apunta a 9.9.9.9" in salida and "registro A de «@»" in salida
-    assert "Nameservers (el DNS" not in salida and "ns1.proveedor.com" in salida
 
 
 # --- Comando --------------------------------------------------------------
@@ -423,14 +387,14 @@ def test_exportar_entra_en_un_home_enlazado(var_www_enlazado):
 
 
 def test_sin_wordpress_con_wordops():
-    remoto = _RemotoFalso([("command -v wo", 0, "WORDOPS\n")])
+    remoto = RemotoFalso([("command -v wo", 0, "WORDOPS\n")])
     with pytest.raises(im._ImportarError, match="WordOps está instalado"):
         im._preparar_plan(remoto, "u@vps", None, None, True)
 
 
 def test_sin_wordpress_ni_wordops():
     with pytest.raises(im._ImportarError, match="no encontré WordOps ni"):
-        im._preparar_plan(_RemotoFalso([]), "u@vps", None, None, True)
+        im._preparar_plan(RemotoFalso([]), "u@vps", None, None, True)
 
 
 def test_url_del_sitio_en_volcados_con_una_fila_por_linea(tmp_path):
@@ -454,3 +418,125 @@ def test_url_del_sitio_no_se_toma_de_otra_tabla(tmp_path):
         b"INSERT INTO `wp_posts` VALUES\n(9,'siteurl','https://otra.com','yes');\n",
     )
     assert im._verificar_respaldo(_zip(tmp_path, sql=sql)).site_url is None
+
+
+# --- Piezas comunes -------------------------------------------------------
+
+
+@pytest.mark.parametrize("modo, con_sudo", [("sudo", True), ("directo", True), ("root", False)])
+def test_como_root_usa_sudo_salvo_como_root(monkeypatch, modo, con_sudo):
+    llamadas = []
+
+    def ssh(comando, **kw):
+        llamadas.append((comando, kw["input"]))
+        return subprocess.CompletedProcess(comando, 0, b"hecho", b"")
+
+    monkeypatch.setattr(im.subprocess, "run", ssh)
+    remoto = im._Remoto("u@vps", [])
+    remoto.modo, remoto.owner = modo, "www-data"
+    r = remoto.como_root("nginx -t", entrada=b"x")
+    comando, entrada = llamadas[0]
+    orden = shlex.split(comando[-1])
+    assert r.stdout == "hecho" and entrada == b"x"
+    assert orden[:2] == ["sh", "-c"]
+    # Sin cabecera del sitio y sin pasar por el dueño.
+    assert orden[2] == ("sudo -n sh -c 'nginx -t'" if con_sudo else "nginx -t")
+
+
+def _remoto_con_sitio(info: str, *, me: str = "www-data") -> RemotoFalso:
+    return RemotoFalso([
+        ("CANDIDATE", 0, "CANDIDATE\t/var/www/destino.com/htdocs\t/var/www/destino.com/wp-config.php\t6.8\n"),
+        ("sudo_owner=", 0, f"WIE\towner\twww-data\nWIE\tgroup\twww-data\nWIE\tme\t{me}\n"
+                           "WIE\tsudo_owner\tyes\nWIE\two\tyes\n"),
+        ("prefix_line", 0, info),
+    ])
+
+
+def test_localizar_sitio_sin_exigir_escritura():
+    # Ni tar, ni permiso de escritura en la raíz o en wp-config.php.
+    remoto = _remoto_con_sitio("WIE\twpbin\t/usr/bin/wp\nWIE\twp_version\t6.8\n", me="deploy")
+    dominio, permisos, info = im._localizar_sitio(remoto, None, True, exigir_escritura=False)
+    assert dominio == "destino.com"
+    assert permisos["wo"] == "yes" and info["wp_version"] == "6.8"
+    assert remoto.root == "/var/www/destino.com/htdocs"
+    assert remoto.cfg == "/var/www/destino.com/wp-config.php"
+    assert (remoto.modo, remoto.owner, remoto.wpbin) == ("sudo", "www-data", "/usr/bin/wp")
+
+
+@pytest.mark.parametrize("info, motivo", [
+    ("WIE\twpbin\t/usr/bin/wp\n", "tar o gzip"),
+    ("WIE\twpbin\t/usr/bin/wp\nWIE\ttar_gzip\tyes\n", "no se puede escribir"),
+    ("", "WP-CLI"),
+])
+def test_localizar_sitio_exige_por_defecto(info, motivo):
+    with pytest.raises(im._ImportarError, match=motivo):
+        im._localizar_sitio(_remoto_con_sitio(info), "destino.com", True)
+
+
+@pytest.mark.parametrize("opciones, verbo", [({}, "Importar"), ({"verbo": "Trabajar"}, "Trabajar")])
+def test_localizar_sitio_pregunta_con_el_verbo_y_admite_un_no(monkeypatch, opciones, verbo):
+    preguntas = []
+    monkeypatch.setattr(im, "_preguntar", lambda texto, **k: preguntas.append(texto) or "n")
+    remoto = _remoto_con_sitio("")
+    assert im._localizar_sitio(remoto, None, False, **opciones) is None
+    assert f"¿{verbo} en «destino.com»?" in preguntas[0]
+    assert len(remoto.llamadas) == 1
+
+
+def test_reemplazar_url_en_ensayo_no_cambia_nada():
+    remoto = RemotoFalso([("search-replace", 0, "3\n")])
+    pares = im._pares_url("origen.com", "destino.com")
+    assert im._reemplazar_url(remoto, pares, ensayo=True) == 3 * len(pares)
+    assert len(remoto.llamadas) == len(pares)
+    assert all("--dry-run" in script for script, _ in remoto.llamadas)
+
+
+def test_reemplazar_url_cambia_solo_los_pares_con_resultados():
+    remoto = RemotoFalso([("www.origen.com", 0, "0\n"), ("search-replace", 0, "2\n")])
+    assert im._reemplazar_url(remoto, im._pares_url("origen.com", "destino.com")) == 4
+    hechas = [s for s, _ in remoto.llamadas if "--dry-run" not in s]
+    assert len(hechas) == 2 and not any("www." in s for s in hechas)
+
+
+class _RemotoLocal(im._Remoto):
+    """Ejecuta el script en este equipo, con un `wp` de mentira."""
+
+    def _comando(self, script, como_dueno):
+        return ["sh", "-c", script]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script de shell del servidor")
+@pytest.mark.parametrize("dropin, wie_p, poner, estado, hace", [
+    (None, "", False, "sin_persistente", "cache flush"),
+    ("LiteSpeed", "si", True, "ajena", None),
+    ("Redis Object Cache", "si", False, "vaciada", "cache flush"),
+    ("Redis Object Cache", "no", False, "sin_prefijo", None),
+    ("Redis Object Cache", "no", True, "prefijo_nuevo",
+     "config set WP_REDIS_PREFIX destino.com: --type=constant"),
+    ("Redis Object Cache", "total", True, "fallo", None),
+])
+def test_vaciar_objetos_solo_vacia_cuando_es_seguro(tmp_path, dropin, wie_p, poner, estado, hace):
+    registro = tmp_path / "ordenes"
+    wp = tmp_path / "wp"
+    wp.write_text(
+        "#!/bin/sh\nshift\n"
+        f'if [ "$1" = eval ]; then echo "Aviso de un plugin"; echo "WIE_P={wie_p}"; exit 0; fi\n'
+        f'echo "$WP_REDIS_SELECTIVE_FLUSH $*" >> {shlex.quote(str(registro))}\n'
+    )
+    wp.chmod(0o755)
+    (tmp_path / "wp-content").mkdir()
+    if dropin:
+        (tmp_path / "wp-content" / "object-cache.php").write_text(f"<?php\n// {dropin}\n")
+    remoto = _RemotoLocal("u@vps", [])
+    remoto.root, remoto.wpbin = str(tmp_path), str(wp)
+
+    assert im._vaciar_objetos(remoto, "destino.com", poner_prefijo=poner) == estado
+    ordenes = registro.read_text().splitlines() if registro.exists() else []
+    if hace is None:
+        assert ordenes == []
+    else:
+        assert len(ordenes) == 1 and ordenes[0].startswith(f"1 {hace}")
+
+
+def test_vaciar_objetos_sin_respuesta_es_fallo():
+    assert im._vaciar_objetos(RemotoFalso([]), "destino.com") == "fallo"

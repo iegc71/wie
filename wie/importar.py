@@ -28,14 +28,13 @@ import subprocess
 import tarfile
 import tempfile
 import time
-import urllib.request
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlparse
 
 import typer
 
@@ -57,6 +56,14 @@ from wie.cli import (
     _suggest_candidate,
     _texto_echo,
     app,
+)
+from wie.domain import (  # noqa: F401
+    _CLOUDFLARE_V4,
+    _es_cloudflare,
+    _evaluar_dns,
+    _explicar_dns,
+    _resolver,
+    _resolver_https,
 )
 from wie.plataforma import consejo_conexion
 
@@ -83,16 +90,6 @@ _USUARIO_RE = re.compile(r"^[A-Za-z0-9._@-]{1,60}$")
 _EMAIL_RE = re.compile(r"^[^@\s'\"]+@[^@\s'\"]+\.[^@\s'\"]+$")
 _CLAVE_MINIMA = 8
 _WP_RAPIDO = "--skip-plugins --skip-themes"
-
-# Rangos IPv4 publicados por Cloudflare: si el dominio resuelve aquí, el
-# registro está «proxied» y la IP real del servidor no se ve en el DNS.
-_CLOUDFLARE_V4 = [
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
-    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
-    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
-    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
-]
-
 
 def _si(pregunta: str, default: str = "n") -> bool:
     """Pregunta [s/n]; Ctrl+D cuenta como la respuesta por defecto."""
@@ -577,6 +574,14 @@ class _Remoto:
             (r.stderr or b"").decode("utf-8", "replace"),
         )
 
+    def como_root(
+        self, script: str, *, entrada: bytes | None = None, timeout: float | None = None
+    ) -> subprocess.CompletedProcess:
+        """Ejecuta `script` como root, sin la cabecera del sitio."""
+        if self.modo != "root":
+            script = f"sudo -n sh -c {shlex.quote(script)}"
+        return self.run(script, entrada=entrada, como_dueno=False, sitio=False, timeout=timeout)
+
     def ok(self, script: str, accion: str, **kwargs) -> str:
         """Como run, pero falla con un mensaje claro si el código no es 0."""
         r = self.run(script, **kwargs)
@@ -732,8 +737,8 @@ def _carpeta_respaldos(root: str, cfg: str, home_dir: str, domain: str, fecha: s
     return destino
 
 
-def _elegir_sitio(candidatos, dominio: str | None):
-    """Sitio del VPS donde importar: por dominio, o eligiéndolo de la lista."""
+def _elegir_sitio(candidatos, dominio: str | None, verbo: str = "Importar"):
+    """Sitio del VPS: por dominio, o eligiéndolo de la lista."""
     if dominio:
         exacto = _exact_candidate(dominio, candidatos)
         if exacto is not None:
@@ -744,7 +749,7 @@ def _elegir_sitio(candidatos, dominio: str | None):
     if len(candidatos) == 1:
         unico = candidatos[0]
         nombre = unico["domain"] or unico["path"]
-        if _si(f"Encontré un WordPress en {unico['path']}. ¿Importar en «{nombre}»? [s/n]"):
+        if _si(f"Encontré un WordPress en {unico['path']}. ¿{verbo} en «{nombre}»? [s/n]"):
             return unico
         return None
     _texto_echo("WordPress encontrados en el VPS:")
@@ -884,6 +889,28 @@ def _pares_url(origen: str, destino: str) -> list[tuple[str, str]]:
     return pares
 
 
+def _reemplazar_url(remoto: _Remoto, pares: list[tuple[str, str]], *, ensayo: bool = False) -> int:
+    """search-replace de cada par en las tablas del sitio; devuelve cuántos cambios.
+
+    Con `ensayo=True` solo suma lo que daría `--dry-run`: no cambia nada.
+    """
+    total = 0
+    for viejo, nuevo in pares:
+        base = (
+            f"wpx search-replace {shlex.quote(viejo)} {shlex.quote(nuevo)} "
+            f"--all-tables-with-prefix --precise --skip-columns=guid {_WP_RAPIDO} --format=count"
+        )
+        previsto = remoto.ok(f"{base} --dry-run", "calcular los cambios de URL").strip()
+        if ensayo:
+            total += int(previsto) if previsto.isdigit() else 0
+            continue
+        if previsto.isdigit() and int(previsto) == 0:
+            continue
+        cambiados = remoto.ok(base, "cambiar las URL").strip()
+        total += int(cambiados) if cambiados.isdigit() else 0
+    return total
+
+
 @dataclass
 class _Estado:
     respaldo: bool = False
@@ -993,6 +1020,40 @@ def _probar_redis(remoto: _Remoto) -> tuple[str, str]:
     if token in lee.stdout:
         return "persistente", "escritura y lectura en procesos distintos"
     return "sin_persistir", "el valor escrito no se leyó desde otro proceso"
+
+
+# `wp cache flush` puede vaciar el Redis de TODOS los sitios del servidor: este
+# script solo vacía cuando es seguro. Necesita D (dominio) y PONER (yes o no).
+_OBJETOS_SCRIPT = r"""
+F="$R/wp-content/object-cache.php"; export WP_REDIS_SELECTIVE_FLUSH=1
+if [ ! -f "$F" ]; then
+  wpx cache flush --skip-plugins --skip-themes >/dev/null 2>&1; E=sin_persistente
+elif ! grep -q 'Redis Object Cache' "$F"; then
+  E=ajena
+else
+  P=$(wpx eval '$p = defined("WP_REDIS_PREFIX") && WP_REDIS_PREFIX !== ""; $s = defined("WP_REDIS_SELECTIVE_FLUSH") && WP_REDIS_SELECTIVE_FLUSH; echo "WIE_P=", $p ? ($s ? "si" : "total") : "no", "\n";' --skip-plugins --skip-themes 2>/dev/null | grep '^WIE_P=')
+  case "$P" in
+    WIE_P=si) wpx cache flush --skip-plugins --skip-themes >/dev/null 2>&1 && E=vaciada || E=fallo;;
+    WIE_P=no) E=sin_prefijo
+      if [ "$PONER" = yes ]; then wpx config set WP_REDIS_PREFIX "$D:" --type=constant --skip-plugins --skip-themes >/dev/null 2>&1 && E=prefijo_nuevo || E=fallo; fi;;
+    *) E=fallo;;
+  esac
+fi
+printf 'WIE\tobjetos\t%s\n' "$E"
+"""
+
+
+def _vaciar_objetos(remoto: _Remoto, dominio: str, poner_prefijo: bool = False) -> str:
+    """Vacía la caché de objetos de un solo sitio.
+
+    Devuelve «sin_persistente», «vaciada», «prefijo_nuevo», «sin_prefijo»,
+    «ajena» o «fallo». `poner_prefijo` solo si las tablas se han cambiado por
+    debajo de WordPress.
+    """
+    r = remoto.run(
+        f"D={shlex.quote(dominio)}\nPONER={'yes' if poner_prefijo else 'no'}\n" + _OBJETOS_SCRIPT
+    )
+    return _parse_claves(r.stdout).get("objetos", "fallo")
 
 
 def _comprobar_carga(remoto: _Remoto) -> dict:
@@ -1168,17 +1229,7 @@ def _aplicar(remoto: _Remoto, plan: Plan, respaldo: Respaldo, estado: _Estado) -
     hecho["urls_cambiadas"] = 0
     if origen and origen != plan.domain.lower():
         _texto_echo(f"Corrigiendo URL: {origen} → {plan.domain}")
-        total = 0
-        for viejo, nuevo in _pares_url(origen, plan.domain):
-            base = (
-                f"wpx search-replace {shlex.quote(viejo)} {shlex.quote(nuevo)} "
-                f"--all-tables-with-prefix --precise --skip-columns=guid {_WP_RAPIDO} --format=count"
-            )
-            previsto = remoto.ok(f"{base} --dry-run", "calcular los cambios de URL").strip()
-            if previsto.isdigit() and int(previsto) == 0:
-                continue
-            cambiados = remoto.ok(base, "cambiar las URL").strip()
-            total += int(cambiados) if cambiados.isdigit() else 0
+        total = _reemplazar_url(remoto, _pares_url(origen, plan.domain))
         _secundario_echo(f"URL cambiadas: {total}")
         hecho["urls_cambiadas"] = total
 
@@ -1315,108 +1366,6 @@ def _probar_web(dominio: str, ip: str) -> tuple[bool, list[str]]:
         else:
             notas.append(f"{esquema}: {codigo_txt}")
     return bien, notas
-
-
-def _resolver_https(nombre: str, tipo: str) -> list[str] | None:
-    """DNS sobre HTTPS con 1.1.1.1, para sistemas sin `dig` (Windows). None si falla."""
-    url = "https://cloudflare-dns.com/dns-query?" + urlencode({"name": nombre, "type": tipo})
-    peticion = urllib.request.Request(url, headers={"accept": "application/dns-json"})
-    try:
-        with urllib.request.urlopen(peticion, timeout=15) as respuesta:
-            datos = json.load(respuesta)
-    except (OSError, ValueError):
-        return None
-    codigo = {"A": 1, "NS": 2}[tipo]
-    return [a["data"].rstrip(".") for a in datos.get("Answer", []) if a.get("type") == codigo]
-
-
-def _resolver(nombre: str, tipo: str = "A") -> list[str]:
-    """Respuestas DNS desde un resolutor público (1.1.1.1), sin caché local."""
-    try:
-        r = subprocess.run(
-            ["dig", "+short", tipo, nombre, "@1.1.1.1"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
-        )
-        if r.returncode == 0:
-            return [l.strip().rstrip(".") for l in r.stdout.splitlines() if l.strip()]
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    respuestas = _resolver_https(nombre, tipo)
-    if respuestas is not None:
-        return respuestas
-    if tipo != "A":
-        return []
-    try:
-        return sorted({i[4][0] for i in socket.getaddrinfo(nombre, None, socket.AF_INET)})
-    except OSError:
-        return []
-
-
-def _es_cloudflare(ip: str) -> bool:
-    try:
-        direccion = ipaddress.ip_address(ip)
-    except ValueError:
-        return False
-    return any(direccion in ipaddress.ip_network(r) for r in _CLOUDFLARE_V4)
-
-
-def _evaluar_dns(dominio: str, ip_vps: str) -> dict:
-    resultado = {}
-    for nombre in (dominio, f"www.{dominio}"):
-        ips = [i for i in _resolver(nombre) if re.fullmatch(r"[0-9.]+", i)]
-        resultado[nombre] = {
-            "ips": ips,
-            "apunta": ip_vps in ips,
-            "cloudflare": any(_es_cloudflare(i) for i in ips),
-        }
-    return resultado
-
-
-def _explicar_dns(dominio: str, ip_vps: str, dns: dict) -> None:
-    principal = dns[dominio]
-    if all(v["apunta"] for v in dns.values()):
-        _exito_echo(f"El DNS ya apunta al VPS ({ip_vps}) para {dominio} y www.{dominio}.")
-        return
-    if principal["cloudflare"]:
-        _aviso_echo(
-            f"{dominio} resuelve a IPs de Cloudflare (proxy): el DNS no deja ver si apunta al VPS. "
-            f"Revisa en Cloudflare que los registros A de @ y www tengan {ip_vps}."
-        )
-        return
-    actual = ", ".join(principal["ips"]) or "ninguna IP"
-    _aviso_echo(
-        f"La migración está hecha, pero {dominio} apunta a {actual} y no al VPS ({ip_vps}). "
-        "Hay que cambiar el DNS en el proveedor del dominio."
-    )
-    servidores = _resolver(dominio, "NS")
-    if servidores:
-        _secundario_echo(f"Nameservers actuales de {dominio}: {', '.join(servidores)}")
-    _texto_echo("¿Cómo gestiona el DNS tu proveedor de dominio?")
-    _secundario_echo("  1) El DNS está en el propio proveedor: cambio un registro A en su panel")
-    _secundario_echo("  2) Quiero cambiar los nameservers a otro servicio de DNS (Cloudflare, OCI DNS…)")
-    _secundario_echo("  3) No lo sé")
-    try:
-        opcion = _preguntar("Elige 1, 2 o 3", default="3", show_default=False).strip()
-    except typer.Abort:
-        opcion = "3"
-    registro_a = [
-        "Registro A (el DNS sigue en tu proveedor):",
-        f"  - En el panel DNS del proveedor, cambia el registro A de «@» ({dominio}) a {ip_vps}.",
-        f"  - Haz lo mismo con «www» (registro A a {ip_vps}, o CNAME www → {dominio}).",
-        "  - No toques los registros MX, SPF (TXT) ni DKIM: el correo sigue igual.",
-        "  - Tarda lo que diga el TTL del registro: de minutos a unas horas.",
-    ]
-    nameservers = [
-        "Nameservers (el DNS pasa a otro servicio):",
-        "  - Antes de cambiarlos, crea en el servicio nuevo TODOS los registros que hay hoy:",
-        f"    A de @ y www → {ip_vps}, y además MX, TXT (SPF, verificaciones) y DKIM del correo.",
-        "  - Si falta alguno, al cambiar los nameservers se cae el correo o esas verificaciones.",
-        "  - Después cambia los nameservers en el proveedor del dominio. Puede tardar hasta 24-48 h.",
-    ]
-    bloques = {"1": [registro_a], "2": [nameservers]}.get(opcion, [registro_a, nameservers])
-    for bloque in bloques:
-        for linea in bloque:
-            _texto_echo(linea)
 
 
 # ---------------------------------------------------------------------------
@@ -1560,10 +1509,18 @@ def importar_command(
         _close_control_master(control_path, servidor)
 
 
-def _preparar_plan(
-    remoto: _Remoto, servidor: str, respaldo: Respaldo, dominio: str | None, as_json: bool
-) -> Plan | None:
-    """Fase B en solo lectura: sitio, permisos, estado del WordPress y preguntas."""
+def _localizar_sitio(
+    remoto: _Remoto,
+    dominio: str | None,
+    as_json: bool,
+    exigir_escritura: bool = True,
+    verbo: str = "Importar",
+) -> tuple[str, dict, dict] | None:
+    """Busca el WordPress en el VPS y deja `remoto` listo para actuar sobre él.
+
+    Devuelve (dominio, permisos, información), o None si el usuario no elige
+    ninguno. Con `exigir_escritura=False` no pide `tar` ni permisos de escritura.
+    """
     if not as_json:
         _secundario_echo("Buscando WordPress en el VPS...")
     with _make_progress() as progress:
@@ -1602,7 +1559,7 @@ def _preparar_plan(
         if elegido is None:
             raise _ImportarError("indica --domain con el sitio del VPS donde importar.")
     else:
-        elegido = _elegir_sitio(candidatos, dominio)
+        elegido = _elegir_sitio(candidatos, dominio, verbo)
         if elegido is None:
             return None
     remoto.root = elegido["path"] or ""
@@ -1649,12 +1606,25 @@ def _preparar_plan(
             "no hay WP-CLI en el VPS. Instálalo (https://wp-cli.org) o usa WordOps, que lo trae."
         )
     remoto.wpbin = info["wpbin"]
-    if info.get("tar_gzip") != "yes":
+    if exigir_escritura and info.get("tar_gzip") != "yes":
         raise _ImportarError("faltan tar o gzip en el VPS.")
-    if info.get("root_writable") != "yes" or info.get("config_writable") != "yes":
+    if exigir_escritura and (
+        info.get("root_writable") != "yes" or info.get("config_writable") != "yes"
+    ):
         raise _ImportarError(
             f"como '{remoto.owner}' no se puede escribir en la raíz del sitio o en wp-config.php."
         )
+    return dominio, permisos, info
+
+
+def _preparar_plan(
+    remoto: _Remoto, servidor: str, respaldo: Respaldo, dominio: str | None, as_json: bool
+) -> Plan | None:
+    """Fase B en solo lectura: sitio, permisos, estado del WordPress y preguntas."""
+    sitio = _localizar_sitio(remoto, dominio, as_json)
+    if sitio is None:
+        return None
+    dominio, permisos, info = sitio
     vps_prefix = _leer_prefijo((info.get("prefix_line") or "").encode()) or "?"
     fecha = datetime.now().strftime("%Y%m%d-%H%M%S")
     initial = "wp-content-initial" if info.get("initial_exists") != "yes" else f"wp-content-initial-{fecha}"
