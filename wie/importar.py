@@ -57,6 +57,7 @@ from wie.cli import (
     _texto_echo,
     app,
 )
+from wie import finding  # el módulo: puede estar aún a medio importar
 from wie.domain import (  # noqa: F401
     _CLOUDFLARE_V4,
     _es_cloudflare,
@@ -822,15 +823,16 @@ def _elegir_sitio_a_abrir(candidatos, dominio: str | None, verbo: str):
             return con_ese[0]
     if len(candidatos) == 1:
         unico = candidatos[0]
-        nombre = _dominio_de(unico) or dominio or unico["path"]
-        if _si(f"Encontré un WordPress en {unico['path']}. ¿{verbo} en «{nombre}»? [s/n]"):
+        ruta = finding.limpio(unico["path"])
+        nombre = _dominio_de(unico) or dominio or ruta
+        if _si(f"Encontré un WordPress en {ruta}. ¿{verbo} en «{nombre}»? [s/n]"):
             return unico
         return None
     _texto_echo("WordPress encontrados en el VPS:")
     for i, c in enumerate(candidatos, 1):
         _secundario_echo(
-            f"  {i}. {_dominio_de(c) or '(sin dominio en la ruta)'}  {c['path']}  "
-            f"{c['wordpress_version'] or '?'}"
+            f"  {i}. {_dominio_de(c) or '(sin dominio en la ruta)'}  {finding.limpio(c['path'])}  "
+            f"{finding.limpio(c['wordpress_version'] or '?')}"
         )
     while True:
         try:
@@ -1610,6 +1612,11 @@ def _leer_sitio(remoto: _Remoto) -> tuple[dict, dict]:
     return permisos, info
 
 
+def _rutas(candidatos) -> str:
+    """Las rutas de los sitios, para un mensaje: son texto del servidor."""
+    return ", ".join(finding.limpio(c["path"]) for c in candidatos)
+
+
 def _buscar_por_home(remoto: _Remoto, dominio: str, sin_dominio, candidatos) -> dict:
     """El único sitio sin dominio en la ruta cuyo `home` es `dominio`."""
     encontrados = []
@@ -1624,12 +1631,12 @@ def _buscar_por_home(remoto: _Remoto, dominio: str, sin_dominio, candidatos) -> 
     if len(encontrados) == 1:
         return encontrados[0]
     if encontrados:
-        rutas = ", ".join(c["path"] for c in encontrados)
+        rutas = _rutas(encontrados)
         raise _ImportarError(
             f"varios WordPress tienen «{dominio}» como `home`: {rutas}. "
             "Ejecuta sin --json para elegir uno."
         )
-    rutas = ", ".join(c["path"] for c in candidatos)
+    rutas = _rutas(candidatos)
     raise _ImportarError(
         f"ningún WordPress del VPS es «{dominio}» ni por su ruta ni por su `home` (hay: {rutas}). "
         "Revisa [sitio] o ejecuta sin --json para elegirlo de la lista."
@@ -1644,6 +1651,7 @@ def _dominio_por_home(
     Devuelve None si el usuario no lo confirma. Del `home` solo se muestra el
     host: la URL puede llevar una clave.
     """
+    ruta = finding.limpio(ruta)
     real = _dominio_de_url(home)
     if real:
         if not dominio or dominio.removeprefix("www.") == real:
@@ -1741,7 +1749,7 @@ def _localizar_sitio(
         else:
             con_ese = _sitios_de(dominio, candidatos)
             if len(con_ese) > 1:
-                rutas = ", ".join(c["path"] for c in con_ese)
+                rutas = _rutas(con_ese)
                 raise _ImportarError(
                     f"hay varios WordPress de «{dominio}»: {rutas}. "
                     "Ejecuta sin --json para elegir uno."
@@ -1757,7 +1765,7 @@ def _localizar_sitio(
         if elegido is None:
             if importando:
                 raise _ImportarError("indica --domain con el sitio del VPS donde importar.")
-            rutas = ", ".join(c["path"] for c in candidatos)
+            rutas = _rutas(candidatos)
             if dominio:
                 raise _ImportarError(
                     f"'{dominio}' no está entre los WordPress del VPS (encontrados: {rutas}): "

@@ -584,6 +584,67 @@ def test_import_conserva_el_dominio_escrito(monkeypatch, encontrados, dominio, r
         assert "¿Importar en «/home/u/public_html»?" in preguntas[0]
 
 
+# Fuera del CSI: `typer.echo` ya quita los colores cuando no hay terminal.
+_SUCIO = "\x1b]0;malo\x07\u202e\x07"
+
+
+def _sucios(*rutas):
+    return "".join(
+        f"CANDIDATE\t{r}{_SUCIO}\t{r}/wp-config.php\t6.8{_SUCIO}\n" for r in rutas
+    )
+
+
+def _sin_controles(texto):
+    assert not any(c in texto for c in "\x1b\x07\u202e") and "malo" not in texto
+
+
+@pytest.mark.parametrize("rutas, dominio", [
+    (("/var/www/uno.com/htdocs", "/var/www/dos.com/htdocs"), None),
+    (("/var/www/uno.com/htdocs", "/var/www/dos.com/htdocs"), "tres.com"),
+    (("/home/a/uno.com", "/srv/uno.com"), "uno.com"),
+    (("/home/a/public_html", "/home/b/public_html"), "tres.com"),  # por `home`
+])
+def test_localizar_sitio_con_json_limpia_las_rutas(rutas, dominio):
+    remoto = RemotoFalso([("CANDIDATE", 0, _sucios(*rutas))])
+    with pytest.raises(im._ImportarError) as error:
+        im._localizar_sitio(remoto, dominio, True, exigir_escritura=False, verbo="Trabajar")
+    _sin_controles(str(error.value))
+    assert all(ruta in str(error.value) for ruta in rutas)
+
+
+@pytest.mark.parametrize("rutas", [
+    ("/home/a/public_html",),
+    ("/var/www/uno.com/htdocs", "/var/www/dos.com/htdocs"),
+])
+def test_localizar_sitio_limpia_lo_que_pregunta_y_lista(monkeypatch, capsys, rutas):
+    remoto = RemotoFalso([("CANDIDATE", 0, _sucios(*rutas))])
+    preguntas = []
+    monkeypatch.setattr(im, "_preguntar", lambda texto, **k: preguntas.append(texto) or "")
+    assert im._localizar_sitio(remoto, None, False, exigir_escritura=False, verbo="Trabajar") is None
+    visto = "".join(preguntas) + "".join(capsys.readouterr())
+    _sin_controles(visto)
+    assert all(ruta in visto for ruta in rutas)
+
+
+@pytest.mark.parametrize("home, dominio", [("", "uno.com"), ("", None), ("https://otro.com", "uno.com")])
+def test_localizar_sitio_limpia_la_ruta_al_comprobar_el_home(monkeypatch, capsys, home, dominio):
+    remoto = RemotoFalso([
+        ("CANDIDATE", 0, _sucios("/home/a/public_html")),
+        ("sudo_owner=", 0, "WIE\towner\tu\nWIE\tme\tu\n"),
+        ("prefix_line", 0, f"WIE\twpbin\t/usr/bin/wp\nWIE\thome\t{home}\n"),
+    ])
+    preguntas = []
+    contestadas = ["s"]  # abrir el único sitio
+    monkeypatch.setattr(
+        im, "_preguntar",
+        lambda texto, **k: preguntas.append(texto) or (contestadas.pop() if contestadas else ""),
+    )
+    im._localizar_sitio(remoto, dominio, False, exigir_escritura=False, verbo="Trabajar")
+    visto = "".join(preguntas) + "".join(capsys.readouterr())
+    _sin_controles(visto)
+    assert "/home/a/public_html" in visto
+
+
 def test_reemplazar_url_en_ensayo_no_cambia_nada():
     remoto = RemotoFalso([("search-replace", 0, "3\n")])
     pares = im._pares_url("origen.com", "destino.com")

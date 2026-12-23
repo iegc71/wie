@@ -142,6 +142,11 @@ COMMANDS: list[tuple[str, str, str]] = [
         "Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha",
         "wie backup schedule usuario@IP -i ~/.ssh/clave.key",
     ),
+    (
+        "sites",
+        "Sitios que wie recuerda al abrirlos: verlos (list) y olvidarlos (forget)",
+        "wie sites list",
+    ),
 ]
 
 # Pasos para preparar a mano el respaldo que luego consume `wie import`:
@@ -1612,3 +1617,5 @@ def exportar_command(
 from wie import importar as _importar  # noqa: E402,F401
 # `wie backup` usa los helpers de importar: se registra después.
 from wie import salva as _salva  # noqa: E402,F401
+# `wie sites` usa los dos anteriores: se registra el último.
+from wie import sites as _sites  # noqa: E402,F401

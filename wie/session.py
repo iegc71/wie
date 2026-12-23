@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import typer
@@ -22,6 +24,7 @@ from wie.cli import (
     _secundario_echo,
     _ssh_options,
 )
+from wie import finding, sites
 from wie.importar import (
     _DOMINIO_RE,
     _WP_RAPIDO,
@@ -72,7 +75,8 @@ class Sitio:
         # Las líneas WIE_JSON llevan datos del sitio: no van en el mensaje.
         r.stdout = "\n".join(l for l in lineas if "WIE_JSON" not in l)
         r.stderr = "\n".join(l for l in r.stderr.split("\n") if "WIE_JSON" not in l)
-        raise WieError(f"WordPress no respondió como se esperaba ({_detalle(r)}).")
+        detalle = finding.limpio(_detalle(r))
+        raise WieError(f"WordPress no respondió como se esperaba ({detalle}).")
 
 
 def _es_multisitio(remoto: _Remoto) -> bool | None:
@@ -89,6 +93,37 @@ def _es_multisitio(remoto: _Remoto) -> bool | None:
     return False if "'MULTISITE' is not defined" in r.stderr + r.stdout else None
 
 
+def anotar(s: Sitio, comando: str, resumen: str) -> None:
+    """Apunta en `~/.wie/history.jsonl` un cambio ya hecho. Si no puede, avisa.
+
+    `resumen` no lleva claves, correos ni nombres de usuarios.
+    """
+    linea = json.dumps(  # solo ASCII: ningún separador raro parte la línea
+        {
+            "fecha": datetime.now().isoformat(timespec="seconds"),
+            "sitio": s.dominio,
+            "comando": comando,
+            "resumen": resumen,
+        }
+    )
+    ruta = sites.carpeta() / "history.jsonl"
+    try:
+        sites.carpeta().mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(ruta, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(descriptor, "a", encoding="ascii", newline="\n") as f:
+            f.write(linea + "\n")
+    except OSError as exc:
+        _aviso_echo(
+            f"Aviso: el cambio está hecho, pero no pude apuntarlo en {ruta} ({exc.strerror or exc}).",
+            err=True,
+        )
+
+
+def _sanear(mensaje: str) -> str:
+    """`limpio` sin perder el final: corta a 300 y ahí suele ir qué hacer."""
+    return "".join(finding.limpio(mensaje[i : i + 300]) for i in range(0, len(mensaje), 300))
+
+
 @contextmanager
 def abrir_sitio(
     servidor: str | None,
@@ -102,16 +137,39 @@ def abrir_sitio(
 ) -> Iterator[Sitio]:
     """Pregunta lo que falte, conecta, localiza el WordPress y cierra al salir.
 
-    Los `WieError`, también los del bloque `with`, salen como mensaje (o JSON)
-    con código 1. Con `escribe=True` se niega a abrir un multisitio.
+    Si `servidor` es un dominio guardado, de ahí salen servidor, clave y puerto.
+    El sitio abierto se guarda. Los `WieError`, también los del bloque `with`,
+    salen como mensaje (o JSON) con código 1. Con `escribe=True` se niega a
+    abrir un multisitio.
     """
 
     def fallar(mensaje: str):
+        mensaje = _sanear(mensaje)  # puede llevar texto del servidor
         if as_json:
             emitir(comando, error=mensaje)
         else:
             _error_echo(f"Error: {mensaje}")
         raise typer.Exit(code=1)
+
+    guardados = sites.leer()  # None: dañado, y ya se ha avisado
+    nombre = (servidor or "").strip().lower()
+    if guardados and "@" not in nombre and nombre in guardados:
+        recordado = sites.conexion(nombre, guardados[nombre], identity, port)
+        if recordado is None:
+            _aviso_echo(
+                f"Aviso: lo guardado de «{finding.limpio(nombre)}» no es válido (¿sigue estando "
+                "la clave?); no lo uso.",
+                err=True,
+            )
+        else:
+            if sitio is not None and sitio.strip().lower() != nombre:
+                # Ambiguo: se podría acabar escribiendo en el sitio que no es.
+                fallar(
+                    f"«{nombre}» es un sitio guardado y además has escrito «{sitio}». Usa "
+                    f"`wie {comando} {nombre}` o `wie {comando} usuario@host {sitio}`."
+                )
+            servidor, identity, port = recordado
+            sitio = nombre
 
     while not servidor or not _SSH_TARGET_RE.match(servidor):
         invalido = f"'{servidor}' no parece un destino SSH válido (usuario@IP o alias)."
@@ -160,7 +218,7 @@ def abrir_sitio(
                     "`wp config get MULTISITE --type=constant`."
                 )
             _aviso_echo("No pude saber si es una instalación multisitio.", err=True)
-        yield Sitio(
+        abierto = Sitio(
             remoto=remoto,
             servidor=servidor,
             dominio=dominio,
@@ -170,6 +228,9 @@ def abrir_sitio(
             wordops=permisos.get("wo") == "yes",
             root=permisos.get("sudo_root") == "yes",
         )
+        if guardados is not None:
+            sites.recordar(dominio, servidor, identity, port)
+        yield abierto
     except WieError as exc:
         fallar(str(exc))
     except typer.Abort:

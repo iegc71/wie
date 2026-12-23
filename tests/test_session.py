@@ -763,3 +763,55 @@ def test_php_cortado_con_otros_separadores_no_muestra_los_datos(por_stderr):
     with pytest.raises(session.WieError, match="Warning: algo") as error:
         s.php("<?php")
     assert "ana@ejemplo.com" not in str(error.value) and "tres" not in str(error.value)
+
+
+# Fuera del CSI: `typer.echo` ya quita los colores cuando no hay terminal.
+_SUCIO = "\x1b]0;malo\x07\u202e\x07"
+
+
+def _sin_controles(texto):
+    assert not any(c in texto for c in "\x1b\x07\x9b\u202e") and "malo" not in texto
+
+
+def _error_json(capsys, **opciones):
+    with pytest.raises(typer.Exit):
+        with _abrir(as_json=True, **opciones):
+            pytest.fail("ha abierto el sitio")
+    return json.loads(capsys.readouterr().out)["error"]
+
+
+def test_el_detalle_de_un_error_del_servidor_sale_limpio(monkeypatch, capsys):
+    remoto, _ = _simular_ssh(monkeypatch, _reglas())
+    remoto.reglas.insert(0, ("sudo_owner=", 1, f"Error: {_SUCIO}boom\x9b31m\n"))
+    error = _error_json(capsys)
+    _sin_controles(error)
+    assert "boom" in error
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_un_error_con_texto_del_servidor_sale_limpio(monkeypatch, capsys, as_json):
+    info = "WIE\twpbin\t/usr/bin/wp\nWIE\ttar_gzip\tyes\n"
+    permisos = f"WIE\towner\twww{_SUCIO}\nWIE\tme\tdeploy\nWIE\tsudo_owner\tyes\n"
+    _simular_ssh(monkeypatch, _reglas(info=info, permisos=permisos))
+    with pytest.raises(typer.Exit):
+        with _abrir(as_json=as_json, escribe=True):
+            pytest.fail("ha abierto el sitio")
+    out, err = capsys.readouterr()
+    mensaje = json.loads(out)["error"] if as_json else err
+    _sin_controles(mensaje)
+    assert "como 'www' no se puede escribir" in mensaje
+
+
+def test_un_error_largo_no_pierde_lo_que_hay_que_hacer(monkeypatch, capsys):
+    rutas = [f"/var/www/sitio-numero-{n}.com/htdocs" for n in range(20)]
+    _simular_ssh(monkeypatch, _reglas(candidatos=_candidatos(*rutas)))
+    error = _error_json(capsys, sitio=None)
+    assert all(ruta in error for ruta in rutas)
+    assert error.endswith("Indica el dominio de aquel donde trabajar.")
+
+
+def test_php_limpia_el_detalle():
+    s = sitio_falso([("eval-file", 255, f"PHP Fatal error: {_SUCIO}algo\x1b[31m\n")])
+    with pytest.raises(session.WieError, match="algo") as error:
+        s.php("<?php")
+    _sin_controles(str(error.value))
