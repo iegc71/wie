@@ -296,3 +296,26 @@ En el VPS real, solo lectura: `programar --json` ofrece `codelisto.com` (WordPre
 
 Falta: instalar en el VPS, hacer la primera salva y `probar` los dos sitios.
 
+## Linux y Windows (2026-12-23)
+
+El repositorio pasó a ser público y el cliente, hasta entonces solo usado en macOS, debe servir en Linux y Windows.
+
+| Diferencia | Solución |
+|---|---|
+| El OpenSSH de Windows no admite `ControlMaster` | En Windows, `BatchMode` y clave en `ssh-agent` |
+| Windows no trae `dig` | DNS por HTTPS si no hay `dig` |
+| Salida redirigida con la codificación local | UTF-8 forzado |
+| No hay Llavero | `secret-tool` en Linux; Administrador de credenciales en Windows |
+| La carpeta de descargas de Linux puede llamarse de otra forma | Se lee `user-dirs.dirs` |
+
+GitHub Actions ejecuta los tests en Linux, macOS y Windows, y en Ubuntu una prueba de punta a punta (`tests/e2e/linux.sh`: MariaDB, WordPress, SSH, systemd y un volumen aparte reales).
+
+Fallos que solo aparecieron en esa prueba:
+
+- `ssh` leía la entrada estándar aunque no la usara y se tragaba las respuestas canalizadas o tecleadas por adelantado.
+- Con `mariadb-dump` 11 (una fila del `INSERT` por línea), `importar` no encontraba la URL del respaldo y el resumen decía «URL: sin cambios» antes de cambiarlas.
+
+Sin probar: Windows nativo contra un servidor real.
+
+La salva programada en el VPS está en marcha para `codelisto.com` (primera salva comprobada en `/mnt/data/wie-salvas`); falta añadir `opinado.com` y ejecutar `probar`.
+

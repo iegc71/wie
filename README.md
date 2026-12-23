@@ -35,17 +35,14 @@ un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
 
 | Sistema | Estado |
 |---|---|
-| macOS | Usado y probado. |
-| Linux | Debería funcionar; todavía sin probar. |
-| Windows con WSL2 | Debería funcionar como Linux; todavía sin probar. |
-| Windows sin WSL | No sirve para trabajar con servidores: su OpenSSH no admite `ControlMaster`, que `wie` usa en cada conexión. |
+| macOS | Usado en real; tests en cada cambio. |
+| Linux | Probado en cada cambio sobre Ubuntu: `salva`, `exportar` e `importar` de punta a punta. |
+| Windows (nativo) | Los tests del programa pasan en cada cambio; **todavía no se ha probado contra un servidor real**. Exige la clave SSH en `ssh-agent`. |
+| Windows con WSL2 | Es un Linux; sin probar aparte. |
 
 Hace falta Git, [uv](https://docs.astral.sh/uv/) y OpenSSH. `wie importar`
-usa además `curl` y `dig`. Python 3.11+ es obligatorio; si no lo tienes, uv lo
-descarga.
-
-El repositorio es privado: para clonarlo necesitas una cuenta de GitHub con
-acceso (`gh auth login`, o la URL SSH si tienes tu clave en GitHub).
+usa además `curl`; `dig` es opcional (sin él, el DNS se consulta por HTTPS).
+Python 3.11+ es obligatorio; si no lo tienes, uv lo descarga.
 
 ### macOS
 
@@ -74,6 +71,10 @@ sudo dnf install -y git curl openssh-clients bind-utils
 sudo pacman -S --needed git curl openssh bind
 ```
 
+Si usas `wie salva` desde un escritorio con llavero (GNOME, KDE), instala
+también `libsecret-tools` (`libsecret` en Fedora y Arch) para que guarde allí la
+clave de las salvas.
+
 Después, uv y `wie`:
 
 ```bash
@@ -85,7 +86,39 @@ uv tool install --python 3.12 -e .
 wie --version
 ```
 
-### Windows (con WSL2)
+### Windows
+
+Windows 10 u 11, sin instalar Linux. `ssh` y `curl` ya vienen. En PowerShell:
+
+```powershell
+winget install Git.Git
+winget install astral-sh.uv
+# cierra y vuelve a abrir PowerShell
+git clone https://github.com/iegc71/wie.git
+cd wie
+uv tool install --python 3.12 -e .
+wie --version
+```
+
+El OpenSSH de Windows no puede reutilizar la conexión, así que `wie` no puede
+preguntarte la passphrase: **la clave debe estar en `ssh-agent`** (no sirve
+entrar con contraseña). Una vez, en PowerShell como administrador:
+
+```powershell
+Get-Service ssh-agent | Set-Service -StartupType Automatic
+Start-Service ssh-agent
+```
+
+Y en tu PowerShell normal:
+
+```powershell
+ssh-add $HOME\.ssh\mi-clave
+ssh usuario@mi-servidor   # la primera vez, para aceptar la huella del servidor
+```
+
+La clave de las salvas se guarda en el Administrador de credenciales.
+
+### Windows con WSL2 (alternativa)
 
 1. En PowerShell como administrador, instala Ubuntu y reinicia si lo pide:
 
@@ -106,12 +139,14 @@ wie --version
 Para que los zip de `wie exportar` queden en Windows, cuando pregunte dónde
 guardar escribe `/mnt/c/Users/TU_USUARIO/Downloads`.
 
-### Diferencias fuera de macOS
+### La clave de las salvas
 
-`wie salva` guarda una copia de la clave de cifrado en el Llavero de macOS. En
-Linux y WSL no hay Llavero: el comando te avisa, y debes copiar tú la clave del
-servidor (`sudo cat /etc/wie/salvas.key`) a un gestor de contraseñas. Sin ella
-las salvas no se abren.
+`wie salva` guarda una copia de la clave de cifrado en el Llavero de macOS, en
+el llavero del escritorio en Linux o en el Administrador de credenciales de
+Windows. En un Linux sin escritorio (o en WSL) no hay llavero: el comando te
+avisa, y debes copiar tú la clave del servidor
+(`sudo cat /etc/wie/salvas.key`) a un gestor de contraseñas. Sin ella las salvas
+no se abren.
 
 ### Actualizar, desinstalar y problemas
 
@@ -291,7 +326,7 @@ MariaDB o MySQL con acceso de root por socket y systemd.
   caduca a los 4 meses, y puedes borrarla al terminar.
 
 > **La clave.** Las salvas van cifradas. La clave se guarda en el VPS
-> (`/etc/wie/salvas.key`) y en el Llavero de tu Mac. Sin ella no se abren.
+> (`/etc/wie/salvas.key`) y en el llavero de tu computadora. Sin ella no se abren.
 
 > **Lo que no protege todavía.** Las salvas están dentro del VPS: no sirven si
 > pierdes el servidor o alguien entra como root. Las aplicaciones en Docker no
