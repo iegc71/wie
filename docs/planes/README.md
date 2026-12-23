@@ -57,6 +57,14 @@ Completan las guías. Si una guía dice otra cosa, manda esto.
 - **`WIE_JSON `** se busca en cualquier punto de la línea: usa `Sitio.php`, no lo leas a mano.
 - **Constantes con `wp config get`:** una verdadera da `1` en WP-CLI 2.12 y `true` en 3.0.1; una falsa, una línea vacía o `false`.
 - **Multisitio:** si WordPress no responde, se mira la constante `MULTISITE`. Si no se puede saber, los comandos que escriben se niegan.
+- **Copias (`wie/undo.py`).** El usuario web puede escribir en la carpeta de la copia, así que nada de lo que hay ahí decide qué hace root:
+  - Un `fichero` con `root=True` se guarda en `/var/backups/wie/<dominio>/<carpeta>/`, solo de root. El manifiesto del sitio lleva su `id`, no su ruta.
+  - No admite enlaces ni carpetas: pasa la ruta real (en `sites-enabled` suele haber un enlace).
+  - `wp-config.php` se copia sin root, también si está fuera de la raíz: `copia.fichero(s.remoto.cfg)`.
+  - Los manifiestos llevan la raíz del sitio, y una copia solo vale para esa raíz.
+  - Si se entra como root, lo del sitio se ejecuta como su dueño con `runuser`; no hace falta `chown`.
+  - Si el dueño del sitio es root, `Copia` se niega.
+- **Volcados:** valen si `db export` sale con 0 y la última línea **empieza** por `-- Dump completed`.
 - **Importaciones:** cada módulo nuevo y cada fichero de tests debe poder cargarse el primero. Importa el módulo (`from wie import salva`), no sus nombres, cuando haya un ciclo.
 
 ## Con subagentes
