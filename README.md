@@ -22,8 +22,10 @@ Comandos que ya funcionan:
 | `wie salva <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
 | `wie importar <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 
-Pendiente (en planificación, ver BRIEFING.md): `wie scan`, `wie malware scan`
-y `wie check-dns`.
+Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): revisar un
+sitio, vaciar sus cachés, actualizarlo, limpiar la base de datos, SSL, PHP,
+rescate, ficheros, copia en Local, salvas externas e informe. Los comandos
+pasarán a llamarse en inglés; los nombres actuales seguirán funcionando.
 
 `wie importar` está probado de punta a punta con un VPS simulado en local. En
 un VPS real con WordOps se ha probado, por ahora, solo el plan (`--json`).
@@ -384,6 +386,7 @@ Documentación del proyecto:
 | Fichero | Contenido |
 |---|---|
 | [BRIEFING.md](BRIEFING.md) | Briefing completo: contexto, alcance, decisiones y hoja de ruta (§24). |
+| [docs/planes/](docs/planes/README.md) | Guías y lista de tareas de lo que falta por programar. |
 | [docs/caso-01.md](docs/caso-01.md) | Caso real en curso (migración a VPS con WordOps) paso a paso, con su «Lista para el CLI». |
 | [AGENTS.md](AGENTS.md) | Reglas para asistentes de IA que trabajen en este repo. |
 
