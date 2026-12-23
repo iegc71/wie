@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Consulta y cambia el estado de docs/planes/tasks.json. Uso: list | next [guía] | show ID | start ID | done ID"""
+"""Consulta y cambia el estado de docs/planes/tasks.json. Uso: list | next [guía] | show ID | start ID | done ID | tests"""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parents[3]
 FICHERO = RAIZ / "docs/planes/tasks.json"
 TODOS = "uv run --no-project pytest -q"
+TROZOS = 4
 
 
 def salir(mensaje: str):
@@ -74,15 +77,42 @@ def empezar(tarea: dict, tareas: list[dict], por_id: dict) -> None:
     print(f"{tarea['id']} en curso.")
 
 
+def comprobar(ordenes: list[str]) -> str:
+    """Ejecuta las órdenes a la vez y devuelve los fallos. La suite va en trozos: cada test, una vez."""
+    bash = shutil.which("bash") or salir("Hace falta bash para ejecutar verify.")
+    pasos = []
+    for orden in dict.fromkeys(ordenes):
+        if orden != TODOS:
+            pasos.append((orden, orden, {}))
+            continue
+        for n in range(TROZOS):
+            pasos.append((f"{orden} · trozo {n + 1}/{TROZOS}", orden, {
+                "WIE_TROZO": f"{n}/{TROZOS}",
+                "PYTHONPATH": str(Path(__file__).parent),
+                "PYTEST_ADDOPTS": "-p trozo -p no:cacheprovider",
+            }))
+
+    def ejecutar(paso) -> subprocess.CompletedProcess:
+        return subprocess.run([bash, "-c", paso[1]], cwd=RAIZ, env={**os.environ, **paso[2]},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+    # Como mucho, la mitad de los núcleos: no cargar el equipo.
+    with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) // 2)) as grupo:
+        resultados = list(grupo.map(ejecutar, pasos))
+    fallos = ""
+    for (nombre, _, _), r in zip(pasos, resultados):
+        final = (r.stdout.strip().splitlines() or [""])[-1]
+        print(f"[{'bien' if r.returncode == 0 else 'FALLA'}] {nombre} · {final}")
+        if r.returncode:
+            fallos += f"\n$ {nombre}\n" + (r.stdout + r.stderr)[-6000:]
+    return fallos
+
+
 def terminar(tarea: dict, tareas: list[dict]) -> None:
     if tarea["status"] != "in_progress":
         salir(f"{tarea['id']} no está en curso.")
-    bash = shutil.which("bash") or salir("Hace falta bash para ejecutar verify.")
-    for orden in dict.fromkeys([*tarea["verify"], TODOS]):
-        r = subprocess.run([bash, "-c", orden], cwd=RAIZ, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        print(f"[{'bien' if r.returncode == 0 else 'FALLA'}] {orden}")
-        if r.returncode:
-            salir((r.stdout + r.stderr)[-6000:] + f"\n{tarea['id']} sigue en curso.")
+    if fallos := comprobar([*tarea["verify"], TODOS]):
+        salir(f"{fallos}\n{tarea['id']} sigue en curso.")
     tarea["status"] = "done"
     guardar(tareas)
     print(f"{tarea['id']} hecha.")
@@ -98,6 +128,8 @@ def main(args: list[str]) -> None:
         if valor and not any(t["epic"].startswith(valor) for t in tareas):
             salir(f"No existe la guía {valor}.")
         return siguiente(tareas, por_id, valor)
+    if orden == "tests":
+        return salir(fallos) if (fallos := comprobar([TODOS])) else None
     if orden not in ("show", "start", "done"):
         salir(__doc__)
     if valor not in por_id:

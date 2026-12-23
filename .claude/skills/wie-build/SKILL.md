@@ -36,6 +36,7 @@ Salvo con `todo`, nunca pases de una guía a otra en la misma petición.
 | `next [guía]` | La tarea en curso o, si no hay, la primera que se puede hacer |
 | `show ID` | Criterios, ficheros y `verify` |
 | `start ID` | La marca `in_progress` |
+| `tests` | Toda la suite, repartida en 4 procesos |
 | `done ID` | Ejecuta `verify` y todos los tests; solo si pasan, la marca `done` |
 
 ## Antes de empezar

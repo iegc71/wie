@@ -29,7 +29,7 @@ No modificas ningún fichero del repositorio, tampoco desde Bash.
 4. **Tests anteriores.** Ninguno debilitado, borrado o saltado, salvo lo que la guía permita.
 5. **Alcance.** Sin cambios en `docs/planes/`, salvo el `status` de esta tarea en `tasks.json`. Ficheros fuera de la lista, solo con motivo.
 
-Ejecuta los tests que necesites. Antes de dar un hallazgo por bueno, confírmalo en el código: qué entrada o estado produce qué fallo. No informes de gustos ni de estilo.
+Ejecuta los tests que necesites; la suite entera, con `python3 .claude/skills/wie-build/tarea.py tests`, que la reparte en 4 procesos. Lanza a la vez las pruebas que no dependan entre sí, y que cada una dure como mucho un minuto. Antes de dar un hallazgo por bueno, confírmalo en el código: qué entrada o estado produce qué fallo. No informes de gustos ni de estilo.
 
 ## Informe final
 

@@ -21,7 +21,7 @@ Programas una sola tarea de `wie`. Recibes su identificador, por ejemplo `E1-T3`
 
 1. Primero los tests: al menos uno por cada criterio de «Terminado cuando». Comprueba que fallan por el motivo esperado.
 2. Después, el código mínimo que los hace pasar, con el estilo del que ya hay.
-3. Ejecuta todos los comandos de `verify` y luego `uv run --no-project pytest -q`.
+3. Ejecuta todos los comandos de `verify` y luego toda la suite con `python3 .claude/skills/wie-build/tarea.py tests`, que la reparte en 4 procesos. Lanza a la vez las comprobaciones largas que no dependan entre sí.
 
 ## Límites
 
