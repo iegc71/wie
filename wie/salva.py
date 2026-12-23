@@ -5,8 +5,8 @@ corre allí como root (con un temporizador de systemd para la salva diaria).
 Aquí solo están las preguntas, la instalación y las llamadas por SSH.
 
 Antes de cualquier cambio se muestra lo que se va a hacer y se confirma.
-La clave que cifra las salvas se guarda en el VPS y en el Llavero del Mac, y
-nunca se muestra.
+La clave que cifra las salvas se guarda en el VPS y en el llavero de tu
+sistema, y nunca se muestra.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import hashlib
 import json
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -26,6 +25,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from wie import plataforma
 from wie.cli import (
     _SSH_TARGET_RE,
     _aviso_echo,
@@ -102,7 +102,7 @@ class _Vps:
     def sin_instalar(self, *args: str) -> dict:
         """Ejecuta el programa sin copiarlo al VPS (solo para órdenes de lectura)."""
         remoto = f"sudo -n {_PYTHON} - {shlex.join(args)}"
-        return self._respuesta(self.ssh(remoto, entrada=_PROGRAMA_LOCAL.read_bytes()))
+        return self._respuesta(self.ssh(remoto, entrada=_programa_local()))
 
     def huella_instalada(self) -> str:
         r = self.ssh(f"sudo -n sha256sum {shlex.quote(_PROGRAMA)} 2>/dev/null || true")
@@ -114,7 +114,7 @@ class _Vps:
             f"mkdir -p {shlex.quote(str(Path(_PROGRAMA).parent))} && cat > {temporal} "
             f"&& chmod 755 {temporal} && mv {temporal} {shlex.quote(_PROGRAMA)}"
         )
-        r = self.ssh(f"sudo -n sh -c {shlex.quote(orden)}", entrada=_PROGRAMA_LOCAL.read_bytes())
+        r = self.ssh(f"sudo -n sh -c {shlex.quote(orden)}", entrada=_programa_local())
         if r.returncode != 0:
             raise _SalvaError(f"no pude instalar el programa en {_PROGRAMA}.")
 
@@ -122,7 +122,7 @@ class _Vps:
         huella = self.huella_instalada()
         if not huella:
             raise _SalvaError("las salvas no están configuradas en este VPS: ejecuta antes `wie salva programar`.")
-        if huella != hashlib.sha256(_PROGRAMA_LOCAL.read_bytes()).hexdigest():
+        if huella != hashlib.sha256(_programa_local()).hexdigest():
             _aviso_echo(
                 "El VPS tiene otra versión del programa de salvas; `wie salva programar` la actualiza.",
                 err=True,
@@ -179,28 +179,22 @@ def _json(comando: str, **datos) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Llavero del Mac
+# Llavero del sistema
 # ---------------------------------------------------------------------------
 
 
 def _guardar_en_llavero(servidor: str, clave: str) -> bool:
-    """La clave entra por stdin de `security -i`: no aparece en la lista de procesos."""
-    if not shutil.which("security") or not _CLAVE_RE.match(clave):
-        return False
-    orden = f'add-generic-password -U -a "{servidor}" -s {_LLAVERO} -w {clave}\n'
-    r = subprocess.run(["security", "-i"], input=orden.encode(), capture_output=True, check=False)
-    return r.returncode == 0 and _leer_del_llavero(servidor) == clave
+    return bool(_CLAVE_RE.match(clave)) and plataforma.llavero_guardar(_LLAVERO, servidor, clave)
 
 
 def _leer_del_llavero(servidor: str) -> str:
-    if not shutil.which("security"):
-        return ""
-    r = subprocess.run(
-        ["security", "find-generic-password", "-a", servidor, "-s", _LLAVERO, "-w"],
-        capture_output=True, check=False,
-    )
-    clave = r.stdout.decode(errors="replace").strip()
-    return clave if r.returncode == 0 and _CLAVE_RE.match(clave) else ""
+    clave = plataforma.llavero_leer(_LLAVERO, servidor)
+    return clave if _CLAVE_RE.match(clave) else ""
+
+
+def _programa_local() -> bytes:
+    """El programa del VPS, siempre con finales de línea de Unix."""
+    return _PROGRAMA_LOCAL.read_bytes().replace(b"\r\n", b"\n")
 
 
 # ---------------------------------------------------------------------------
@@ -449,17 +443,20 @@ def programar(
             if "falta la clave" not in str(exc) or not clave:
                 raise
             _aviso_echo(str(exc))
-            if not _si("Tengo la clave de este VPS en el Llavero. ¿Usarla? [s/n]", default="s"):
+            if not _si("Tengo la clave de este VPS en el llavero. ¿Usarla? [s/n]", default="s"):
                 raise
             hecho = vps.programa("configurar", entrada=json.dumps({**datos, "clave": clave}).encode())
         _exito_echo(f"Programado: cada día a las {hecho['hora']}, en {hecho['destino']}.")
 
         if _guardar_en_llavero(vps.servidor, vps.programa("clave")["clave"]):
-            _exito_echo(f"Clave de las salvas guardada en tu Llavero («{_LLAVERO}», cuenta {vps.servidor}).")
+            _exito_echo(
+                f"Clave de las salvas guardada en {plataforma.nombre_llavero()} "
+                f"(«{_LLAVERO}», cuenta {vps.servidor})."
+            )
         else:
             _aviso_echo(
-                "No pude guardar la clave en el Llavero. Guarda tú una copia: en el VPS, "
-                "`sudo cat /etc/wie/salvas.key`. Sin ella las salvas no se abren."
+                "No pude guardar la clave en un llavero de este equipo. Guarda tú una copia: en el "
+                "VPS, `sudo cat /etc/wie/salvas.key`. Sin ella las salvas no se abren."
             )
 
         ya = {n for n, s in info.get("sitios", {}).items() if s.get("salva_de_hoy")}

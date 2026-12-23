@@ -34,6 +34,13 @@ from rich.table import Table
 from rich.theme import Theme
 
 from wie import __version__
+from wie.plataforma import (
+    ES_WINDOWS,
+    carpeta_descargas,
+    consejo_conexion,
+    opciones_conexion,
+    preparar_consola,
+)
 
 app = typer.Typer(
     name="wie",
@@ -41,6 +48,7 @@ app = typer.Typer(
     add_completion=True,
     no_args_is_help=True,
 )
+preparar_consola()
 console = Console()
 
 
@@ -463,7 +471,7 @@ class _ExportDownloadError(Exception):
 
 def _default_downloads_dir() -> Path:
     """Carpeta de descargas del sistema operativo del usuario (~/Downloads)."""
-    return Path.home() / "Downloads"
+    return carpeta_descargas()
 
 
 def _ssh_options(
@@ -479,14 +487,7 @@ def _ssh_options(
     minúscula ya significa «conservar tiempos»); si se pasa `-p` a scp, el
     número de puerto se interpreta como un fichero más y la copia falla.
     """
-    opts = [
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        f"ControlPath={control_path}",
-        "-o",
-        "ControlPersist=600",
-    ]
+    opts = opciones_conexion(control_path)
     if identity is not None:
         opts += ["-i", str(identity.expanduser())]
     if port is not None:
@@ -502,6 +503,9 @@ def _close_control_master(control_path: Path, servidor: str) -> None:
     siguiente puede cerrarse nada más abrirla («Connection closed by ...»).
     Best effort: si ya no existe, no pasa nada.
     """
+    if ES_WINDOWS:  # sin multiplexión no hay conexión maestra que cerrar
+        shutil.rmtree(control_path.parent, ignore_errors=True)
+        return
     try:
         subprocess.run(
             [
@@ -529,7 +533,7 @@ def _run_download(cmd: list[str], accion: str) -> None:
     piezas no necesitan prompts. En pantalla quedan solo las líneas de acción.
     """
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     except FileNotFoundError as exc:
         raise _ExportDownloadError(
             f"no se encontró el comando '{cmd[0]}' al {accion}. "
@@ -661,7 +665,7 @@ def _remote_wp_content_size(
         result = subprocess.run(
             ["ssh", *ssh_opts, "--", servidor, script],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
             check=False,
         )
@@ -703,7 +707,7 @@ def _remote_has_tar_gzip(servidor: str, ssh_opts: list[str]) -> bool:
         result = subprocess.run(
             ["ssh", *ssh_opts, "--", servidor, script],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
             check=False,
         )
@@ -996,7 +1000,7 @@ def _remote_table_sizes(
         result = subprocess.run(
             ["ssh", *ssh_opts, "--", servidor, script],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
             check=False,
         )
@@ -1028,7 +1032,7 @@ def _remote_preflight(
     """Chequea en el servidor (primero) si hay WP-CLI o un volcado nativo."""
     cmd = ["ssh", *ssh_opts, "--", servidor, _REMOTE_PREFLIGHT_SCRIPT]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     except FileNotFoundError as exc:
         raise _ExportDownloadError(
             "no se encontró el comando 'ssh' al comprobar el servidor. "
@@ -1391,7 +1395,8 @@ def exportar_command(
             "«Connection closed by ...», el servidor cortó la conexión al "
             "abrirla: espera un minuto —los intentos repetidos pueden "
             "bloquear temporalmente la IP— y vuelve a intentarlo. Para "
-            f"probar la conexión a mano: {manual}",
+            f"probar la conexión a mano: {manual}"
+            + consejo_conexion(),
             err=True,
         )
         raise typer.Exit(code=1)
@@ -1405,7 +1410,7 @@ def exportar_command(
                 result = subprocess.run(
                     ssh_cmd,
                     stdout=subprocess.PIPE,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=300,
                     check=False,
                 )

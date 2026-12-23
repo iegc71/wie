@@ -19,12 +19,10 @@ from __future__ import annotations
 
 import argparse
 import bz2
-import fcntl
 import hashlib
 import json
 import os
 import platform
-import pwd
 import re
 import secrets
 import shlex
@@ -36,6 +34,12 @@ import sys
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+
+try:  # El programa corre en Linux; en Windows solo se importa para las pruebas.
+    import fcntl
+    import pwd
+except ImportError:  # pragma: no cover
+    fcntl = pwd = None
 
 VERSION = "1"
 RESTIC_VERSION = "0.20.0"

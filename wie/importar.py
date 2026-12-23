@@ -28,13 +28,14 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.request
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import typer
 
@@ -57,6 +58,7 @@ from wie.cli import (
     _texto_echo,
     app,
 )
+from wie.plataforma import consejo_conexion
 
 
 class _ImportarError(Exception):
@@ -652,7 +654,7 @@ def _conectar(servidor: str, ssh_opts: list[str], identity: Path | None, port: i
         raise _ImportarError(
             f"falló la conexión SSH con '{servidor}' (ver el mensaje de SSH de arriba). "
             f"Comprueba usuario@IP o alias, la clave (-i) y el puerto (-p). Para probar a mano: "
-            f"{manual} {servidor} :"
+            f"{manual} {servidor} :" + consejo_conexion()
         )
 
 
@@ -661,7 +663,7 @@ def _ip_del_servidor(servidor: str) -> str | None:
     host = servidor.rsplit("@", 1)[-1]
     try:
         salida = subprocess.run(
-            ["ssh", "-G", "--", servidor], capture_output=True, text=True, timeout=10, check=False
+            ["ssh", "-G", "--", servidor], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False
         ).stdout
         for linea in (salida or "").splitlines():
             if linea.startswith("hostname "):
@@ -1313,17 +1315,33 @@ def _probar_web(dominio: str, ip: str) -> tuple[bool, list[str]]:
     return bien, notas
 
 
+def _resolver_https(nombre: str, tipo: str) -> list[str] | None:
+    """DNS sobre HTTPS con 1.1.1.1, para sistemas sin `dig` (Windows). None si falla."""
+    url = "https://cloudflare-dns.com/dns-query?" + urlencode({"name": nombre, "type": tipo})
+    peticion = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(peticion, timeout=15) as respuesta:
+            datos = json.load(respuesta)
+    except (OSError, ValueError):
+        return None
+    codigo = {"A": 1, "NS": 2}[tipo]
+    return [a["data"].rstrip(".") for a in datos.get("Answer", []) if a.get("type") == codigo]
+
+
 def _resolver(nombre: str, tipo: str = "A") -> list[str]:
     """Respuestas DNS desde un resolutor público (1.1.1.1), sin caché local."""
     try:
         r = subprocess.run(
             ["dig", "+short", tipo, nombre, "@1.1.1.1"],
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
         )
         if r.returncode == 0:
             return [l.strip().rstrip(".") for l in r.stdout.splitlines() if l.strip()]
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
+    respuestas = _resolver_https(nombre, tipo)
+    if respuestas is not None:
+        return respuestas
     if tipo != "A":
         return []
     try:

@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from typer.testing import CliRunner
 
+import wie.plataforma as plataforma
 import wie.salva as salva
 import wie.servidor.wie_salva as srv
 from wie.cli import app
@@ -187,15 +188,17 @@ def test_con_salvas_y_sin_clave_no_se_genera_otra(etc):
     assert srv.CLAVE.read_text().strip() == "ab" * 32
 
 
-def test_la_clave_va_al_llavero_por_stdin(monkeypatch):
+def test_la_clave_va_al_llavero_de_macos_por_stdin(monkeypatch):
     clave, llamadas = "cd" * 32, []
 
     def run(cmd, **kw):
         llamadas.append((cmd, kw.get("input")))
         return subprocess.CompletedProcess(cmd, 0, clave.encode(), b"")
 
-    monkeypatch.setattr(salva.shutil, "which", lambda n: "/usr/bin/security")
-    monkeypatch.setattr(salva.subprocess, "run", run)
+    monkeypatch.setattr(plataforma, "ES_MACOS", True)
+    monkeypatch.setattr(plataforma, "ES_WINDOWS", False)
+    monkeypatch.setattr(plataforma.shutil, "which", lambda n: "/usr/bin/security")
+    monkeypatch.setattr(plataforma.subprocess, "run", run)
     assert salva._guardar_en_llavero("u@vps", clave) is True
     assert llamadas[0][0] == ["security", "-i"] and clave.encode() in llamadas[0][1]
     assert all(clave not in " ".join(cmd) for cmd, _ in llamadas)
