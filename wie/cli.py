@@ -152,6 +152,11 @@ COMMANDS: list[tuple[str, str, str]] = [
         "Vuelve atrás un cambio de wie desde su copia, o borra la copia (--delete)",
         "wie undo usuario@IP ejemplo.com",
     ),
+    (
+        "cache",
+        "Cachés de un solo sitio: ver qué capas tiene (status)",
+        "wie cache status usuario@IP ejemplo.com",
+    ),
 ]
 
 # Pasos para preparar a mano el respaldo que luego consume `wie import`:
@@ -1623,5 +1628,6 @@ from wie import importar as _importar  # noqa: E402,F401
 from wie import salva as _salva  # noqa: E402,F401
 # `wie sites` usa los dos anteriores.
 from wie import sites as _sites  # noqa: E402,F401
-# `wie undo` usa todo lo anterior: se registra el último.
+# `wie undo` usa todo lo anterior.
 from wie import undo as _undo  # noqa: E402,F401
+from wie import cache as _cache  # noqa: E402,F401
