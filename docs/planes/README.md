@@ -64,11 +64,13 @@ Completan las guías. Si una guía dice otra cosa, manda esto.
   - Los manifiestos llevan la raíz del sitio, y una copia solo vale para esa raíz.
   - Si se entra como root, lo del sitio se ejecuta como su dueño con `runuser`; no hace falta `chown`.
   - Si el dueño del sitio es root, `Copia` se niega.
+  - Una entrada de root nace pendiente y se confirma después de escribir el manifiesto del sitio. Un error de SSH no significa que no se escribiera: no la quites.
 - **Volcados:** valen si `db export` sale con 0 y la última línea **empieza** por `-- Dump completed`.
 - **Fotos (`wie/snapshot.py`).** `antes = tomar(s)` y, tras el cambio, `comparar(antes, tomar(s, [p.url for p in antes.paginas]))`:
   - La de antes lanza `WieError` si no termina: tómala antes de tocar nada. La de después nunca lanza.
   - Una página que antes no daba 2xx ni 3xx no se compara. Si la portada no se ve, `tomar` avisa por stderr.
   - `Pagina.via` dice si respondió este servidor o solo se llegó por DNS; pasar a DNS es un empeoramiento.
+  - Cada orden tiene límite de tiempo, en local y en el servidor. Pon también límite a cualquier otra orden que cargue los plugins.
 - **Importaciones:** cada módulo nuevo y cada fichero de tests debe poder cargarse el primero. Importa el módulo (`from wie import salva`), no sus nombres, cuando haya un ciclo.
 
 ## Con subagentes
