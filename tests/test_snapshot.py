@@ -1074,3 +1074,33 @@ def test_el_script_de_la_foto_funciona_bajo_timeout(tmp_path, monkeypatch):
     )
     assert registro.read_text() == "-k 5 75\n"
     assert r.stdout.startswith(b"WIE\turl\t000\t") and b"http://127.0.0.1:1/a\n" in r.stdout
+
+
+@pytest.mark.parametrize("patron", ["post list", WOO, CARGA])
+def test_el_137_nombra_el_tiempo_y_la_memoria(patron):
+    # También es el código de WP-CLI cuando el servidor lo mata por falta de memoria.
+    s = sitio_falso([(patron, 137, ""), CARGA_BIEN])
+    contestar(s)
+    if patron == CARGA:
+        motivo = snapshot.tomar(s, URLS).carga
+    else:
+        with pytest.raises(im._ImportarError) as error:
+            snapshot.tomar(s)
+        motivo = str(error.value)
+    assert "tardó más de 60 s" in motivo and "falta de memoria" in motivo
+
+
+def test_el_124_es_solo_por_tiempo():
+    s = sitio_falso([(CARGA, 124, "")])
+    contestar(s)
+    motivo = snapshot.tomar(s, URLS).carga
+    assert "tardó más de 60 s" in motivo and "memoria" not in motivo
+
+
+def test_el_aviso_de_portada_no_dice_cuando_se_ha_mirado(capsys):
+    # `wie undo` también la mira después de restaurar.
+    s = sitio_falso([CARGA_BIEN])
+    contestar(s, codigo="500")
+    snapshot.tomar(s)
+    aviso = capsys.readouterr().err
+    assert "la portada no se veía" in aviso and "antes de cambiar nada" not in aviso

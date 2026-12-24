@@ -5,10 +5,10 @@ atrás, lo que hay en ese momento se aparta en `vuelta-<fecha>`, dentro de la
 propia copia: no se borra.
 
 Nada que pueda escribir el usuario web decide qué hace root:
-- Si el dueño del sitio tiene uid 0, no se hace nada: WP-CLI ejecutaría como
-  root lo que la web puede escribir.
+- WordPress nunca se ejecuta como root: `abrir_sitio` se niega si el dueño del
+  sitio tiene uid 0 y, entrando como root, lo del sitio va como su dueño.
 - La carpeta de la copia es suya, así que todo lo que la toca se ejecuta como
-  él (`_como_dueno`).
+  él.
 - Los ficheros de root, con su ruta y lo apartado al volver atrás, van a un
   almacén que solo root puede escribir (`_ALMACEN`). El manifiesto del sitio
   solo guarda su número, para conservar el orden.
@@ -26,11 +26,9 @@ import json
 import posixpath
 import re
 import shlex
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
-from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import typer
@@ -194,26 +192,6 @@ def _variables(**valores: str) -> str:
     return "".join(f"{nombre}={shlex.quote(valor)}\n" for nombre, valor in valores.items())
 
 
-def _como_dueno(
-    s: Sitio, script: str, *, entrada: bytes | None = None, timeout: float | None = None
-):
-    """Todo lo que toca la carpeta del sitio pasa por aquí, WP-CLI incluido."""
-    r = s.remoto
-    if r.modo != "root":
-        return r.run(script, entrada=entrada, timeout=timeout)
-    # Como root, un enlace puesto por el sitio desviaría la escritura.
-    orden = r.cabecera() + "ALLOWROOT=\ncd /\n" + script
-    return r.run(
-        'command -v runuser >/dev/null 2>&1 || { echo "wie: falta runuser en el servidor: '
-        'sin él no puedo actuar como el dueño del sitio" >&2; exit 3; }\n'
-        f"exec runuser -u {shlex.quote(r.owner)} -- sh -c {shlex.quote(orden)}\n",
-        entrada=entrada,
-        como_dueno=False,
-        sitio=False,
-        timeout=timeout,
-    )
-
-
 def _ejecutar(
     s: Sitio, script: str, accion: str, *, root: bool = False, entrada: bytes | None = None
 ) -> str:
@@ -221,45 +199,16 @@ def _ejecutar(
     if root:
         r = s.remoto.como_root(script, entrada=entrada)
     else:
-        r = _como_dueno(s, script, entrada=entrada)
+        r = s.remoto.run(script, entrada=entrada)
     if r.returncode != 0:
         raise WieError(f"falló al {accion} en el VPS ({_detalle(r)}).")
     return r.stdout
-
-
-def _exigir_dueno(s: Sitio) -> None:
-    """Con un dueño de uid 0, WP-CLI ejecutaría como root código que la web puede escribir."""
-    owner = s.remoto.owner
-    r = s.remoto.run(f"id -u {shlex.quote(owner)}\n", como_dueno=False, sitio=False)
-    uid = r.stdout.strip()
-    if owner == "root" or (uid.isdigit() and int(uid) == 0):
-        raise WieError(
-            f"el dueño del sitio es «{owner}», con uid 0: WordPress y sus plugins se ejecutarían "
-            "como root, así que no toco nada. El sitio no debe ser de root: dale un usuario "
-            "propio (en WordOps, www-data) y vuelve a intentarlo."
-        )
-    if r.returncode != 0 or not uid.isdigit():
-        raise WieError(f"no pude saber el uid de «{owner}», el dueño del sitio: no toco nada.")
-
-
-def _del_dueno(s: Sitio) -> Sitio:
-    """El sitio actuando siempre como su dueño, también si se entra como root."""
-    if s.remoto.modo != "root":
-        return s
-    return replace(s, remoto=SimpleNamespace(run=partial(_como_dueno, s)))
 
 
 def _base(s: Sitio) -> str:
     """La carpeta donde van las copias de este sitio."""
     r = s.remoto
     home = s.info.get("home_dir", "")
-    if r.modo == "root" and posixpath.dirname(r.cfg) == r.root.rstrip("/"):
-        # `home_dir` es el de root, donde el dueño no puede escribir.
-        home = r.run(
-            f"getent passwd {shlex.quote(r.owner)} | cut -d: -f6", como_dueno=False, sitio=False
-        ).stdout.strip()
-        if not home.startswith("/"):
-            raise WieError(f"no sé cuál es la carpeta personal de «{r.owner}»: no hago la copia.")
     return posixpath.dirname(_carpeta_respaldos(r.root, r.cfg, home, s.dominio, "x"))
 
 
@@ -373,14 +322,12 @@ class Copia:
 
     @classmethod
     def crear(cls, s: Sitio, comando: str) -> Copia:
-        """No escribe nada: solo comprueba de quién es el sitio."""
-        _exigir_dueno(s)
+        """No pide nada al servidor: la carpeta nace con el primer elemento."""
         return cls(s, comando, _ahora(), s.remoto.root)
 
     @classmethod
     def listar(cls, s: Sitio) -> list[Copia]:
         """Las copias de este sitio con manifiesto, de la más nueva a la más vieja."""
-        _exigir_dueno(s)
         base = _base(s)
         salida = _ejecutar(
             s,
@@ -437,7 +384,6 @@ done
         if self.ruta is None:
             return
         self._exigir_misma_web()
-        _exigir_dueno(self.s)
         if self.s.root or any(map(_es_de_root, self.elementos)):
             # Así lo escribe `_escribir_en_root`.
             suyo = " && ".join(
@@ -958,7 +904,7 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
         tipo, vuelta = e["tipo"], vueltas[False]
         if tipo == "autoload":
             datos = base64.b64encode(json.dumps({e["opcion"]: e["antes"]}).encode()).decode()
-            respuesta = _del_dueno(self.s).php(_AUTOLOAD_PHP, datos)
+            respuesta = self.s.php(_AUTOLOAD_PHP, datos)
             if not isinstance(respuesta, dict) or respuesta.get("fallos") != []:
                 raise WieError("WordPress no pudo cambiar el autoload.")
             return
@@ -1077,13 +1023,20 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
                 "guardar las tablas actuales",
             )
         self.tablas_tocadas = True
-        _ejecutar(
-            self.s,
-            "set -e\n" + _variables(B=self.ruta, K=e["copia"])
-            + 'gzip -t "$B/$K"\n'
-            + f'gzip -dc "$B/$K" | wpx db import - {_WP_RAPIDO}\n',
-            "importar las tablas",
-        )
+        try:
+            _ejecutar(
+                self.s,
+                "set -e\n" + _variables(B=self.ruta, K=e["copia"])
+                + 'gzip -t "$B/$K"\n'
+                + f'gzip -dc "$B/$K" | wpx db import - {_WP_RAPIDO}\n',
+                "importar las tablas",
+            )
+        except KeyboardInterrupt:
+            # La importación sigue allí: lo que se vacíe ahora puede volver a llenarse.
+            raise WieError(
+                f"{_INTERRUMPIDO} Cuando termine, vacía la caché del sitio: hasta entonces puede "
+                "seguir enseñando datos de antes."
+            ) from None
 
     def _exigir_validos(self) -> None:
         if not all(_elemento_valido(e, self.s.remoto.cfg) for e in self.elementos):
@@ -1109,7 +1062,6 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
         self._exigir_misma_web()
         self._exigir_validos()
         self.avisos, self.tablas_tocadas = [], False
-        _exigir_dueno(self.s)
         elementos = self._leer_almacen()  # antes que nada: si no cuadra, no se sigue
         if not elementos:
             return None
@@ -1282,7 +1234,11 @@ def _borrar_copia(s: Sitio, copia: Copia, elementos: list[dict], error: str) -> 
         _aviso_echo(f"No puedo leer lo que guarda: {error}")
     _aviso_echo("Esto no se puede deshacer.")
     _confirmar("¿Borrar la copia? [s/n]")
-    copia.borrar()
+    try:
+        copia.borrar()
+    except KeyboardInterrupt:
+        _error_echo(f"Puede que la copia haya quedado a medio borrar: {_INTERRUMPIDO}")
+        raise typer.Exit(code=1) from None
     _session().anotar(s, "undo", f"borrada la copia {posixpath.basename(copia.ruta)}")
     _exito_echo("Copia borrada.")
 
@@ -1321,33 +1277,48 @@ def _resumir(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
 
 
 def _comprobar_web(s: Sitio, antes: snapshot.Foto | None) -> bool:
-    """Compara con la foto de antes y mira la portada. True si hay algo que atender."""
-    if antes is None:
-        _aviso_echo("No se ha podido comprobar la web: mírala a mano.")
-        return True
+    """Compara con la foto de antes y mira la portada. True si hay algo que atender.
+
+    Sin foto de antes, o si en ella la portada no se veía, se toma otra de cero,
+    que sigue las redirecciones para encontrar dónde se ve ahora.
+    """
+    peor, despues = [], None
     try:
-        despues = snapshot.tomar(s, [p.url for p in antes.paginas])
+        if antes is not None:
+            despues = snapshot.tomar(s, [p.url for p in antes.paginas])
+            peor = snapshot.comparar(antes, despues)
+            for frase in peor:
+                _aviso_echo(f"Ha empeorado: {frase}")
+        # Sin páginas en la de antes no hay `curl`: mirar otra vez no diría nada.
+        if antes is None or (antes.paginas and not antes.portada):
+            _texto_echo("Miro cómo responde la web ahora; puede tardar unos minutos...")
+            ahora = snapshot.tomar(s)
+            mal = snapshot.mal_sin_antes(ahora)
+        else:
+            ahora, mal = despues, snapshot.mal_portada(antes, despues)
     except WieError as exc:
         _aviso_echo(f"No pude comprobar la web después ({finding.limpio(str(exc))}): mírala a mano.")
         return True
-    peor = snapshot.comparar(antes, despues)
-    for frase in peor:
-        _aviso_echo(f"Ha empeorado: {frase}")
-    if antes.carga and despues.carga:
-        _aviso_echo(f"WordPress sigue sin cargar: {finding.limpio(despues.carga)}")
-    mal = snapshot.mal_portada(antes, despues)
+    carga = ahora.carga or (despues.carga if despues is not None else "")
+    ya_dicho = antes is not None and not antes.carga and despues.carga  # lo dice `comparar`
+    if carga and not ya_dicho:
+        sigue = "sigue sin cargar" if antes is not None and antes.carga else "no carga"
+        _aviso_echo(f"WordPress {sigue}: {finding.limpio(carga)}")
     if mal:
         _aviso_echo(f"La web no se ve bien: {mal}.")
-    if peor or mal or despues.carga:
+    if peor or mal or carga:
+        return True
+    if antes is None:
+        _aviso_echo("La web responde, pero sin la foto de antes no sé si algo ha empeorado.")
         return True
     _exito_echo("La web no ha empeorado.")
     return False
 
 
-def _vaciar_cache(s: Sitio, web: Sitio, *, tablas: bool) -> bool:
+def _vaciar_cache(s: Sitio, *, tablas: bool) -> bool:
     """Vacía la caché de objetos y dice cómo ha ido. True si ha quedado sin vaciar."""
     try:
-        objetos = _vaciar_objetos(web.remoto, s.dominio, poner_prefijo=tablas)
+        objetos = _vaciar_objetos(s.remoto, s.dominio, poner_prefijo=tablas)
     except WieError:
         objetos = "fallo"
     if objetos == "prefijo_nuevo":
@@ -1362,11 +1333,10 @@ def _restaurar_copia(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
     """Resumen, pregunta, foto, vuelta atrás, caché y comprobación."""
     _resumir(s, copia, elementos)
     _confirmar("¿Restaurar esta copia? [s/n]")
-    web = _del_dueno(s)
     antes = None
     # Que la foto falle o la web esté caída no impide deshacer: suele ser el motivo.
     try:
-        antes = snapshot.tomar(web)
+        antes = snapshot.tomar(s)
     except WieError as exc:
         _aviso_echo(f"Aviso: no pude fotografiar la web antes ({finding.limpio(str(exc))}). Sigo.")
     except KeyboardInterrupt:
@@ -1384,7 +1354,7 @@ def _restaurar_copia(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
     except WieError:
         if copia.tablas_tocadas:  # WordPress seguiría sirviendo lo de antes de importar
             try:
-                _vaciar_cache(s, web, tablas=True)
+                _vaciar_cache(s, tablas=True)
             except KeyboardInterrupt:
                 _aviso_echo(_CACHE_DE_OBJETOS["fallo"])
         raise
@@ -1397,8 +1367,8 @@ def _restaurar_copia(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
             f"restaurada la copia {posixpath.basename(copia.ruta)} ({len(elementos)} elementos)",
         )
         tablas = any(e["tipo"] == "tablas" for e in elementos)
-        atender = _vaciar_cache(s, web, tablas=tablas) or atender
-        atender = _comprobar_web(web, antes) or atender
+        atender = _vaciar_cache(s, tablas=tablas) or atender
+        atender = _comprobar_web(s, antes) or atender
     except KeyboardInterrupt:
         _error_echo(
             "Interrumpido: la copia ya está restaurada, pero no he terminado de vaciar la caché "
@@ -1460,9 +1430,7 @@ def deshacer_command(
                 _aviso_echo("Esa copia no guarda nada que reponer.")
                 raise typer.Exit(code=2)
             _restaurar_copia(s, copia, elementos)
-        except KeyboardInterrupt:
-            if borrar:
-                _error_echo(f"Puede que la copia haya quedado a medio borrar: {_INTERRUMPIDO}")
-                raise typer.Exit(code=1) from None
-            _aviso_echo("Interrumpido: no se ha restaurado nada.")
+        except KeyboardInterrupt:  # antes de borrar o de restaurar
+            hecho = "borrado" if borrar else "restaurado"
+            _aviso_echo(f"Interrumpido: no se ha {hecho} nada.", err=as_json)
             raise typer.Exit(code=2) from None

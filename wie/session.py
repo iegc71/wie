@@ -140,7 +140,8 @@ def abrir_sitio(
     Si `servidor` es un dominio guardado, de ahí salen servidor, clave y puerto.
     El sitio abierto se guarda. Los `WieError`, también los del bloque `with`,
     salen como mensaje (o JSON) con código 1. Con `escribe=True` se niega a
-    abrir un multisitio.
+    abrir un multisitio. WordPress nunca se ejecuta como root: entrando así va
+    como el dueño del sitio, y si este tiene uid 0 no se abre.
     """
 
     def fallar(mensaje: str):
@@ -199,7 +200,7 @@ def abrir_sitio(
         _secundario_echo(f"Conectando con {servidor} por SSH...", err=True)
         _conectar(servidor, opciones, identity, port, reintentar=not as_json)
         localizado = _localizar_sitio(
-            remoto, sitio, as_json, exigir_escritura=escribe, verbo="Trabajar"
+            remoto, sitio, as_json, exigir_escritura=escribe, verbo="Trabajar", sin_root=True
         )
         if localizado is None:
             _aviso_echo("Sin sitio: no se ha cambiado nada.")

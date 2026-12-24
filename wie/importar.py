@@ -73,6 +73,10 @@ class _ImportarError(Exception):
     """Fallo de la importación; el mensaje dice qué ha pasado y qué hacer."""
 
 
+class _ComoRoot(_ImportarError):
+    """WordPress acabaría ejecutándose como root. Buscando entre sitios, no se salta."""
+
+
 class _Interrumpido(Exception):
     """Cierre del terminal (SIGHUP) o SIGTERM durante los cambios en el VPS."""
 
@@ -448,6 +452,13 @@ printf 'WIE\towner\t%s\nWIE\tgroup\t%s\nWIE\tme\t%s\nWIE\tsudo_owner\t%s\nWIE\ts
   "$owner" "$group" "$me" "$sudo_owner" "$sudo_root" "$wo" "$redis"
 """
 
+# Solo con `sin_root`, como el usuario SSH: con qué se actuaría como el dueño (O).
+_DUENO_SCRIPT = r"""
+printf 'WIE\tuid\t%s\n' "$(id -u -- "$O" 2>/dev/null)"
+printf 'WIE\thome\t%s\n' "$(getent passwd "$O" 2>/dev/null | cut -d: -f6)"
+if command -v runuser >/dev/null 2>&1; then printf 'WIE\trunuser\tyes\n'; fi
+"""
+
 # Como el dueño del sitio: WP-CLI, prefijo, contenido, espacio y herramientas.
 _INFO_SCRIPT = r"""
 wpbin=""
@@ -509,9 +520,10 @@ class _Remoto:
     """Ejecuta scripts en el VPS por la conexión SSH multiplexada.
 
     `modo` decide cómo se actúa sobre el sitio: «directo» (el usuario SSH es
-    el dueño), «sudo» (sudo -n -u <dueño>) o «root» (como root con
-    --allow-root y chown al final). Los scripts de sitio llevan una cabecera
-    con R (raíz), CFG (wp-config.php), WPBIN y la función `wpx`.
+    el dueño), «sudo» (sudo -n -u <dueño>), «root» (como root con
+    --allow-root y chown al final; solo `import`) o «runuser» (entrando como
+    root, como el dueño). Los scripts de sitio llevan una cabecera con R
+    (raíz), CFG (wp-config.php), WPBIN y la función `wpx`.
     """
 
     def __init__(self, servidor: str, ssh_opts: list[str]) -> None:
@@ -521,6 +533,7 @@ class _Remoto:
         self.me = ""  # usuario conectado
         self.owner = ""
         self.group = ""
+        self.home = ""  # carpeta personal del dueño; solo en modo «runuser»
         self.root = ""
         self.cfg = ""
         self.wpbin = ""
@@ -528,6 +541,10 @@ class _Remoto:
     def _comando(self, script: str, como_dueno: bool) -> list[str]:
         if como_dueno and self.modo == "sudo":
             remoto = f"sudo -n -u {shlex.quote(self.owner)} -H sh -c {shlex.quote(script)}"
+        elif como_dueno and self.modo == "runuser":
+            # `runuser -u` conserva el HOME de root y la carpeta desde la que se llama.
+            dentro = f"export HOME={shlex.quote(self.home)}\ncd /\n{script}"
+            remoto = f"runuser -u {shlex.quote(self.owner)} -- sh -c {shlex.quote(dentro)}"
         else:
             remoto = f"sh -c {shlex.quote(script)}"
         return ["ssh", *self.ssh_opts, "--", self.servidor, remoto]
@@ -1586,8 +1603,45 @@ def importar_command(
         _close_control_master(control_path, servidor)
 
 
-def _leer_sitio(remoto: _Remoto) -> tuple[dict, dict]:
-    """Permisos y estado del WordPress de `remoto.root`; deja `remoto` listo para actuar."""
+def _exigir_sin_root(remoto: _Remoto) -> None:
+    """Comprueba que WordPress no se va a ejecutar como root: carga PHP que la web escribe.
+
+    En modo «runuser» deja además en `remoto` la carpeta personal del dueño.
+    """
+    datos = _parse_claves(
+        remoto.ok(f"O={shlex.quote(remoto.owner)}\n" + _DUENO_SCRIPT,
+                  "mirar quién es el dueño del sitio", como_dueno=False, sitio=False)
+    )
+    owner, ruta, uid = remoto.owner, finding.limpio(remoto.root), datos.get("uid", "")
+    if owner == "root" or (uid.isdigit() and int(uid) == 0):
+        raise _ComoRoot(
+            f"el dueño del sitio {ruta} es «{owner}», con uid 0: WordPress y sus plugins se "
+            "ejecutarían como root, así que no toco nada. El sitio no debe ser de root: dale un "
+            "usuario propio (en WordOps, www-data) y vuelve a intentarlo."
+        )
+    if not uid.isdigit():
+        raise _ImportarError(
+            f"no pude saber el uid de «{owner}», el dueño del sitio {ruta}: no toco nada."
+        )
+    if remoto.modo != "runuser":
+        return
+    if datos.get("runuser") != "yes":
+        raise _ComoRoot(
+            f"falta runuser en el servidor: sin él no puedo actuar como «{owner}», el dueño del "
+            "sitio, y como root no ejecuto WordPress. Instala util-linux o entra con un usuario "
+            "con sudo."
+        )
+    remoto.home = datos.get("home", "")
+    if not remoto.home.startswith("/"):
+        raise _ImportarError(f"no sé cuál es la carpeta personal de «{owner}»: no toco nada.")
+
+
+def _leer_sitio(remoto: _Remoto, *, sin_root: bool = False) -> tuple[dict, dict]:
+    """Permisos y estado del WordPress de `remoto.root`; deja `remoto` listo para actuar.
+
+    Con `sin_root` no ejecuta WordPress como root: entrando así usa `runuser`, y
+    si el dueño del sitio tiene uid 0 lanza `_ImportarError`.
+    """
     permisos = _parse_claves(
         remoto.ok(f"R={shlex.quote(remoto.root)}\n" + _PERMISOS_SCRIPT, "comprobar los permisos",
                   como_dueno=False, sitio=False)
@@ -1600,12 +1654,14 @@ def _leer_sitio(remoto: _Remoto) -> tuple[dict, dict]:
     elif permisos.get("sudo_owner") == "yes":
         remoto.modo = "sudo"
     elif permisos.get("me") == "root":
-        remoto.modo = "root"
+        remoto.modo = "runuser" if sin_root else "root"
     else:
         raise _ImportarError(
             f"el sitio es de '{remoto.owner}' y entras como '{permisos.get('me')}' sin sudo. "
             "Entra con el dueño del sitio o con un usuario con sudo sin contraseña."
         )
+    if sin_root:
+        _exigir_sin_root(remoto)
 
     info = _parse_claves(remoto.ok(_INFO_SCRIPT, "leer el estado del WordPress"))
     if not info.get("wpbin"):
@@ -1621,13 +1677,17 @@ def _rutas(candidatos) -> str:
     return ", ".join(finding.limpio(c["path"]) for c in candidatos)
 
 
-def _buscar_por_home(remoto: _Remoto, dominio: str, sin_dominio, candidatos) -> dict:
+def _buscar_por_home(
+    remoto: _Remoto, dominio: str, sin_dominio, candidatos, *, sin_root: bool = False
+) -> dict:
     """El único sitio sin dominio en la ruta cuyo `home` es `dominio`."""
     encontrados = []
     for c in sin_dominio:
         remoto.root, remoto.cfg = c["path"] or "", c["wp_config_path"] or ""
         try:
-            _, info = _leer_sitio(remoto)
+            _, info = _leer_sitio(remoto, sin_root=sin_root)
+        except _ComoRoot:
+            raise
         except _ImportarError:
             continue  # sin poder leerlo no se sabe de qué dominio es
         if _dominio_de_url(info.get("home", "")) == dominio.removeprefix("www."):
@@ -1698,11 +1758,13 @@ def _localizar_sitio(
     as_json: bool,
     exigir_escritura: bool = True,
     verbo: str = "Importar",
+    sin_root: bool = False,
 ) -> tuple[str, dict, dict] | None:
     """Busca el WordPress en el VPS y deja `remoto` listo para actuar sobre él.
 
     Devuelve (dominio, permisos, información), o None si el usuario no elige
     ninguno. Con `exigir_escritura=False` no pide `tar` ni permisos de escritura.
+    Con `sin_root` no ejecuta WordPress como root (ver `_leer_sitio`).
     Los errores hablan de `--domain` si el verbo es «Importar»; si no, de los
     argumentos `[servidor] [sitio]`, y el dominio devuelto es el del sitio abierto:
     el que revela la ruta o, si no lo revela, el de su `home`.
@@ -1764,7 +1826,9 @@ def _localizar_sitio(
                 # Con un solo sitio, su `home` se comprueba después.
                 elegido = (
                     candidatos[0] if len(candidatos) == 1
-                    else _buscar_por_home(remoto, dominio, sin_dominio, candidatos)
+                    else _buscar_por_home(
+                        remoto, dominio, sin_dominio, candidatos, sin_root=sin_root
+                    )
                 )
         if elegido is None:
             if importando:
@@ -1806,7 +1870,7 @@ def _localizar_sitio(
             if not _DOMINIO_RE.match(dominio):
                 _error_echo("Error: escribe un dominio válido, p. ej. ejemplo.com.")
 
-    permisos, info = _leer_sitio(remoto)
+    permisos, info = _leer_sitio(remoto, sin_root=sin_root)
     if exigir_escritura and info.get("tar_gzip") != "yes":
         raise _ImportarError("faltan tar o gzip en el VPS.")
     if exigir_escritura and (

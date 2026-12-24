@@ -2,6 +2,7 @@ import gzip
 import io
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -725,3 +726,221 @@ def test_vaciar_objetos_solo_vacia_cuando_es_seguro(tmp_path, dropin, wie_p, pon
 
 def test_vaciar_objetos_sin_respuesta_es_fallo():
     assert im._vaciar_objetos(RemotoFalso([]), "destino.com") == "fallo"
+
+
+# --- Entrando como root: WordPress nunca se ejecuta como root ---------------
+
+
+_DE_ROOT = "WIE\towner\twww-data\nWIE\tgroup\twww-data\nWIE\tme\troot\nWIE\tsudo_owner\tno\n"
+_DUENO = "WIE\tuid\t33\nWIE\thome\t/var/www\nWIE\trunuser\tyes\n"
+
+
+def _como_root(*antes, permisos=_DE_ROOT, dueno=_DUENO, candidatos=None):
+    candidatos = candidatos or (
+        "CANDIDATE\t/var/www/destino.com/htdocs\t/var/www/destino.com/wp-config.php\t6.8\n"
+    )
+    return RemotoFalso([
+        *antes,
+        ("CANDIDATE", 0, candidatos),
+        ("sudo_owner=", 0, permisos),
+        ("id -u -- ", 0, dueno),
+        ("prefix_line", 0, "WIE\twpbin\t/usr/bin/wp\nWIE\thome\thttps://destino.com\n"),
+    ])
+
+
+def _con_wp(remoto):
+    """Los scripts del sitio: los únicos que definen `wpx` y pueden llamar a WP-CLI."""
+    return [script for script, _ in remoto.llamadas if "prefix_line" in script or "wpx " in script]
+
+
+def _trabajar(remoto, dominio=None, as_json=True, **opciones):
+    return im._localizar_sitio(
+        remoto, dominio, as_json, exigir_escritura=False, verbo="Trabajar", **opciones
+    )
+
+
+def _ordenes_ssh(monkeypatch, remoto):
+    """El `_Remoto` de siempre sobre las reglas del falso; devuelve las órdenes enviadas."""
+    ordenes = []
+
+    def ssh(comando, **kw):
+        ordenes.append(comando[-1])
+        dentro = shlex.split(comando[-1])[-1]
+        r = RemotoFalso.run(remoto, dentro, entrada=kw["input"])
+        return subprocess.CompletedProcess(comando, r.returncode, r.stdout.encode(), b"")
+
+    monkeypatch.setattr(im.subprocess, "run", ssh)
+    remoto.run = lambda script, **kw: im._Remoto.run(remoto, script, **kw)
+    return ordenes
+
+
+def test_entrando_como_root_el_sitio_va_con_runuser(monkeypatch):
+    remoto = _como_root()
+    ordenes = _ordenes_ssh(monkeypatch, remoto)
+    _trabajar(remoto, sin_root=True)
+    assert (remoto.modo, remoto.home) == ("runuser", "/var/www")
+    [info] = [shlex.split(o) for o in ordenes if "prefix_line" in o]
+    assert info[:-1] == ["runuser", "-u", "www-data", "--", "sh", "-c"]
+    # `runuser -u` conserva el HOME y la carpeta de root.
+    assert info[-1].startswith("export HOME=/var/www\ncd /\n")
+    assert "ALLOWROOT=\n" in info[-1] and "--allow-root" not in info[-1]
+    # Lo que no toca WordPress sigue como root.
+    assert all(o.startswith("sh -c ") for o in ordenes if "prefix_line" not in o)
+
+    del ordenes[:]
+    remoto.como_root("nginx -t")
+    assert ordenes == ["sh -c 'nginx -t'"]
+
+
+def test_runuser_cita_el_dueno_y_su_carpeta():
+    remoto = im._Remoto("u@vps", [])
+    remoto.modo, remoto.owner, remoto.home = "runuser", "a b;id", "/home/a b'$(id)"
+    orden = shlex.split(remoto._comando("echo hola", True)[-1])
+    assert orden[:-1] == ["runuser", "-u", "a b;id", "--", "sh", "-c"]
+    assert orden[-1] == f"export HOME={shlex.quote(remoto.home)}\ncd /\necho hola"
+    assert shlex.split(remoto._comando("echo hola", False)[-1]) == ["sh", "-c", "echo hola"]
+
+
+def test_runuser_conserva_el_limite(monkeypatch):
+    limites = []
+
+    def ssh(comando, **kw):
+        limites.append(kw["timeout"])
+        return subprocess.CompletedProcess(comando, 0, b"", b"")
+
+    monkeypatch.setattr(im.subprocess, "run", ssh)
+    remoto = im._Remoto("u@vps", [])
+    remoto.modo, remoto.owner, remoto.home = "runuser", "www-data", "/var/www"
+    remoto.run("echo hola", timeout=75)
+    assert limites == [75]
+
+
+@pytest.mark.parametrize("permisos, modo", [
+    (_DE_ROOT.replace("sudo_owner\tno", "sudo_owner\tyes"), "sudo"),
+    (_DE_ROOT.replace("me\troot", "me\twww-data"), "directo"),
+])
+def test_con_sin_root_los_demas_modos_no_cambian(permisos, modo):
+    # Ni hace falta `runuser`.
+    remoto = _como_root(permisos=permisos, dueno="WIE\tuid\t33\nWIE\thome\t\n")
+    _trabajar(remoto, sin_root=True)
+    assert remoto.modo == modo
+
+
+@pytest.mark.parametrize("owner, uid, me, sudo", [
+    ("root", "0", "root", "no"),  # sería «directo»
+    ("toor", "0", "root", "no"),  # sería «runuser»
+    ("toor", "0", "root", "yes"),
+    ("toor", "0", "toor", "no"),
+    ("root", "0", "deploy", "yes"),
+    ("root", "", "root", "no"),
+])
+def test_un_dueno_de_uid_0_es_un_error_antes_de_wp(owner, uid, me, sudo):
+    permisos = f"WIE\towner\t{owner}\nWIE\tme\t{me}\nWIE\tsudo_owner\t{sudo}\n"
+    remoto = _como_root(
+        permisos=permisos, dueno=f"WIE\tuid\t{uid}\nWIE\thome\t/root\nWIE\trunuser\tyes\n"
+    )
+    with pytest.raises(im._ImportarError, match="uid 0.*no debe ser de root"):
+        _trabajar(remoto, sin_root=True)
+    assert _con_wp(remoto) == []
+
+
+@pytest.mark.parametrize("dueno, motivo", [
+    ("WIE\tuid\t33\nWIE\thome\t/var/www\n", "falta runuser"),
+    ("WIE\tuid\t\nWIE\thome\t/var/www\nWIE\trunuser\tyes\n", "uid"),
+    ("", "uid"),
+    ("WIE\tuid\t33\nWIE\thome\t\nWIE\trunuser\tyes\n", "carpeta personal"),
+])
+def test_sin_poder_actuar_como_el_dueno_no_se_llama_a_wp(dueno, motivo):
+    remoto = _como_root(dueno=dueno)
+    with pytest.raises(im._ImportarError, match=motivo):
+        _trabajar(remoto, sin_root=True)
+    assert _con_wp(remoto) == []
+
+
+_DOS_SIN_DOMINIO = (
+    "CANDIDATE\t/home/a/public_html\t/home/a/public_html/wp-config.php\t6.8\n"
+    "CANDIDATE\t/home/b/public_html\t/home/b/public_html/wp-config.php\t6.8\n"
+)
+
+
+@pytest.mark.parametrize("dueno, motivo", [
+    ("WIE\tuid\t33\nWIE\thome\t/var/www\n", "falta runuser"),
+    ("WIE\tuid\t0\nWIE\thome\t/root\nWIE\trunuser\tyes\n", "uid 0"),
+])
+def test_al_buscar_entre_varios_sitios_tambien_se_niega(dueno, motivo):
+    remoto = _como_root(dueno=dueno, candidatos=_DOS_SIN_DOMINIO)
+    with pytest.raises(im._ImportarError, match=motivo):
+        _trabajar(remoto, "destino.com", sin_root=True)
+    assert _con_wp(remoto) == []
+
+
+def test_al_buscar_entre_varios_sitios_uno_ilegible_se_sigue_saltando():
+    remoto = _como_root(candidatos=_DOS_SIN_DOMINIO)
+    ids = iter(["", _DUENO, _DUENO])
+    remoto.reglas.insert(0, ("id -u -- ", 0, lambda: next(ids)))
+    _trabajar(remoto, "destino.com", sin_root=True)
+    assert remoto.root == "/home/b/public_html"
+
+
+def test_al_buscar_entre_varios_sitios_como_root_wp_va_con_runuser(monkeypatch):
+    remoto = _como_root(candidatos=_DOS_SIN_DOMINIO)
+    homes = iter(["https://otro.com", "https://destino.com", "https://destino.com"])
+    remoto.reglas.insert(
+        0, ("prefix_line", 0, lambda: f"WIE\twpbin\t/usr/bin/wp\nWIE\thome\t{next(homes)}\n")
+    )
+    ordenes = _ordenes_ssh(monkeypatch, remoto)
+    _trabajar(remoto, "destino.com", sin_root=True)
+    con_wp = [o for o in ordenes if "prefix_line" in o]
+    assert len(con_wp) == 3 and all(o.startswith("runuser -u www-data -- sh -c ") for o in con_wp)
+
+
+def test_en_import_el_modo_root_sigue_igual(monkeypatch):
+    # Ni se mira el dueño, ni hace falta `runuser`, ni cambia una orden.
+    remoto = _como_root(dueno="")
+    ordenes = _ordenes_ssh(monkeypatch, remoto)
+    im._localizar_sitio(remoto, "destino.com", True, exigir_escritura=False)
+    assert remoto.modo == "root"
+    assert not any("id -u -- " in o or "runuser" in o for o in ordenes)
+    [info] = [o for o in ordenes if "prefix_line" in o]
+    remoto.wpbin = ""  # aún no se sabía al pedirla
+    assert shlex.split(info) == ["sh", "-c", remoto.cabecera() + im._INFO_SCRIPT]
+    assert "ALLOWROOT=--allow-root\n" in info
+
+
+class _RunuserLocal(im._Remoto):
+    """Las órdenes de siempre, con `sh` en este equipo en vez de `ssh`."""
+
+    def _comando(self, script, como_dueno):
+        return ["sh", "-c", super()._comando(script, como_dueno)[-1]]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="scripts de shell del servidor")
+@pytest.mark.parametrize("hay_runuser", [True, False])
+def test_sh_runuser_mira_el_dueno_y_actua_como_el(tmp_path, monkeypatch, hay_runuser):
+    binarios = tmp_path / "bin"
+    binarios.mkdir()
+    casa = tmp_path / "casa de 'www' $(x)"
+    falsos = {
+        "id": "echo 33",
+        "getent": f"printf 'www-data:x:33:33::%s:/usr/sbin/nologin\\n' {shlex.quote(str(casa))}",
+    }
+    if hay_runuser:
+        falsos["runuser"] = 'printf "como %s\\n" "$2"\nshift 3\nexec "$@"'
+    for nombre, texto in falsos.items():
+        ruta = binarios / nombre
+        ruta.write_text(f"#!/bin/sh\n{texto}\n")
+        ruta.chmod(0o755)
+    # Solo lo de mentira y lo que usan los scripts: aquí puede haber un `runuser` de verdad.
+    for nombre in ("sh", "cut"):
+        (binarios / nombre).symlink_to(shutil.which(nombre))
+    monkeypatch.setenv("PATH", str(binarios))
+    remoto = _RunuserLocal("u@vps", [])
+    remoto.modo, remoto.owner = "runuser", "www-data"
+    if not hay_runuser:
+        with pytest.raises(im._ImportarError, match="falta runuser"):
+            im._exigir_sin_root(remoto)
+        return
+    im._exigir_sin_root(remoto)
+    assert remoto.home == str(casa)
+    r = remoto.run('printf "%s|%s" "$HOME" "$PWD"', sitio=False)
+    assert r.stdout == f"como www-data\n{casa}|/"

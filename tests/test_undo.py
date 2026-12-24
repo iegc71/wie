@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -44,7 +45,6 @@ def _reglas(*antes, libre=10_000_000, necesita=100):
     """Un servidor que dice que sí a todo; lo de `antes` manda."""
     return [
         *antes,
-        ("id -u ", 0, "33\n"),
         ("WIE\\talmacen", 0, "WIE\talmacen\tno\n"),
         ("information_schema", 0, _ESQUEMA),
         ("db tables", 0, "wp_options,wp_posts\n"),
@@ -59,7 +59,6 @@ def _reglas(*antes, libre=10_000_000, necesita=100):
 def _copia(*antes, **opciones):
     s = sitio_falso(_reglas(*antes, **opciones))
     copia = undo.Copia.crear(s, "update")
-    s.remoto.llamadas.clear()  # crear solo pregunta el uid del dueño: ver su test
     return s, copia
 
 
@@ -80,10 +79,10 @@ def _indice(scripts, texto):
 # --- Guardar (con RemotoFalso) ---------------------------------------------
 
 
-def test_crear_solo_pregunta_el_uid_del_dueno():
+def test_crear_no_pide_nada_al_servidor():
     s = sitio_falso(_reglas())
     copia = undo.Copia.crear(s, "update")
-    assert _scripts(s) == ["id -u www-data\n"] and copia.ruta is None
+    assert _scripts(s) == [] and copia.ruta is None
 
 
 @pytest.mark.parametrize("guardar, escritura", [
@@ -251,26 +250,20 @@ def test_fichero_de_root_va_al_almacen_de_root():
     }
 
 
-def test_modo_root_actua_como_el_dueno_en_la_carpeta_del_sitio():
-    s, copia = _copia(("getent passwd", 0, "/home/dueño\n"))
-    s.remoto.modo = "root"
+def test_entrando_como_root_la_copia_va_a_la_carpeta_del_dueno():
+    s, copia = _copia()
+    s.remoto.modo = "runuser"
     s.remoto.cfg = f"{s.remoto.root}/wp-config.php"  # dentro de la web
-    assert s.remoto.llamadas == []
+    s.info["home_dir"] = "/home/dueño"  # `_INFO_SCRIPT` corre como él, con su HOME
     copia.carpeta("wp-content/plugins/x")
     copia.tablas(None)
     copia.autoload("gorda", "on")
     copia.terminar()
     copia.restaurar()
-    # home_dir es el de root: la copia va a la carpeta personal del dueño.
     assert copia.ruta == f"/home/dueño/wie-backups/ejemplo.com/{_FECHA}"
-    directos = [x for x in _scripts(s) if x.startswith(("id -u", "getent")) or "WIE\\talmacen" in x]
-    assert "getent passwd www-data | cut -d: -f6" in directos
-    resto = [x for x in _scripts(s) if x not in directos]
-    assert resto
-    for script in resto:
-        assert script.startswith("command -v runuser"), script
-        assert "exec runuser -u www-data -- sh -c " in script
-    assert not any("chown" in script for script in resto)
+    # El envoltorio de `runuser` lo pone `_Remoto`: aquí no se repite nada de eso.
+    for script in _scripts(s):
+        assert not any(x in script for x in ("runuser", "getent", "id -u", "chown")), script
 
 
 def test_mover_apunta_antes_de_mover():
@@ -427,7 +420,7 @@ def test_listar_y_borrar():
         ("20270101-000004", manifiesto(version=2)),
         ("../fuera", manifiesto()),
     ])
-    s = sitio_falso([("id -u ", 0, "33\n"), ("manifiesto.json", 0, salida)])
+    s = sitio_falso([("manifiesto.json", 0, salida)])
     copias = undo.Copia.listar(s)
     assert [c.ruta.removeprefix(_BASE + "/") for c in copias] == [
         "20270101-000000", f"{_FECHA}-10", f"{_FECHA}-2", _FECHA,
@@ -435,7 +428,7 @@ def test_listar_y_borrar():
     assert (copias[0].comando, copias[0].estado, copias[0].bytes) == ("update", "hecha", 12 * 1024)
     s.remoto.llamadas.clear()
     copias[0].borrar()
-    _, de_root, del_sitio = _scripts(s)  # antes, el uid del dueño
+    de_root, del_sitio = _scripts(s)
     assert "A=/var/backups/wie/ejemplo.com/20270101-000000\n" in de_root
     assert f"B={_BASE}/20270101-000000\n" in del_sitio
 
@@ -490,6 +483,8 @@ class _Local(im._Remoto):
     """El `_Remoto` de siempre, pero con `sh` en este equipo en vez de `ssh`."""
 
     def _comando(self, script, como_dueno):
+        if self.modo == "runuser":  # con el envoltorio de verdad
+            return ["sh", "-c", super()._comando(script, como_dueno)[-1]]
         return ["sh", "-c", script]
 
 
@@ -943,17 +938,17 @@ def _runuser_falso(casa, monkeypatch):
         "shift 3\nexec \"$@\"\n",
     )
     monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
-    casa.s.remoto.modo = "root"
+    casa.s.remoto.modo, casa.s.remoto.home = "runuser", str(casa.casa)
     return registro
 
 
 @con_sh
 def test_sh_modo_root_usa_runuser(casa, monkeypatch):
     registro = _runuser_falso(casa, monkeypatch)
-    ordenes, de_root = [], []
+    duenos, de_root = [], []
     remoto = casa.s.remoto
     comando, como_root = remoto._comando, remoto.como_root
-    remoto._comando = lambda script, dueno: ordenes.append(script) or comando(script, dueno)
+    remoto._comando = lambda script, dueno: duenos.append(dueno) or comando(script, dueno)
     remoto.como_root = lambda script, **k: de_root.append(script) or como_root(script, **k)
 
     conf, copia, _ = _de_root(casa)
@@ -967,23 +962,9 @@ def test_sh_modo_root_usa_runuser(casa, monkeypatch):
     assert conf.read_text() == "antes" and (casa.raiz / "f").read_text() == "antes"
     assert (casa.plugin / "a.php").read_text() == "viejo"
     assert (casa.bd / "wp_options").read_text() == "opciones viejas"
-    del_sitio = [o for o in ordenes if o not in de_root and not o.startswith("id -u")]
-    assert del_sitio and all(o.startswith("command -v runuser") for o in del_sitio)
-    assert registro.read_text().splitlines() == [f"-u {getpass.getuser()} --"] * len(del_sitio)
-
-
-@con_sh
-def test_sh_sin_runuser_no_se_hace_nada(casa, monkeypatch):
-    vacia = casa.bd.parent / "sin nada"
-    vacia.mkdir()
-    (vacia / "id").symlink_to(shutil.which("id"))
-    casa.s.remoto.modo = "root"
-    casa.s.remoto._comando = lambda script, dueno: ["/bin/sh", "-c", script]
-    monkeypatch.setenv("PATH", str(vacia))
-    copia = undo.Copia.crear(casa.s, "update")
-    with pytest.raises(WieError, match="runuser"):
-        copia.carpeta("wp-content/plugins/mi plugin's")
-    assert not casa.base.exists()
+    # Solo lo de root va sin `runuser`: todo lo demás, como el dueño.
+    assert duenos.count(False) == len(de_root) and True in duenos
+    assert registro.read_text().splitlines() == [f"-u {getpass.getuser()} --"] * duenos.count(True)
 
 
 # --- wp-config.php fuera de la raíz (WordOps) ------------------------------
@@ -1238,40 +1219,6 @@ def test_sh_disco_lleno_no_deja_a_medias_el_fichero_activo(casa, monkeypatch):
     with pytest.raises(WieError, match="vuelta-"):
         copia.restaurar()
     assert conf.read_text() == "después" and _restos(conf.parent) == ["x.conf"]
-
-
-# --- 4. Un dueño con uid 0 ejecutaría como root lo que la web puede escribir
-
-
-@con_sh
-@pytest.mark.parametrize("dueno", ["root", "toor"])
-def test_sh_con_un_dueno_de_uid_0_no_se_hace_nada(casa, monkeypatch, dueno):
-    (casa.raiz / "f").write_text("antes")
-    copia = undo.Copia.crear(casa.s, "update")
-    copia.fichero("f")
-    copia.terminar()
-    (casa.raiz / "f").write_text("después")
-    casa.binario("id", "#!/bin/sh\necho 0\n")
-    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
-    casa.s.remoto.owner = dueno
-    ordenes, comando = [], casa.s.remoto._comando
-    casa.s.remoto._comando = lambda script, d: ordenes.append(script) or comando(script, d)
-    for accion in (
-        lambda: undo.Copia.crear(casa.s, "update"),
-        lambda: undo.Copia.listar(casa.s),
-        copia.restaurar,
-        copia.borrar,
-    ):
-        with pytest.raises(WieError, match="no debe ser de root"):
-            accion()
-    assert all(o.startswith("id -u") for o in ordenes)
-    assert (casa.raiz / "f").read_text() == "después" and Path(copia.ruta).exists()
-
-
-def test_sin_saber_el_uid_del_dueno_no_se_hace_nada():
-    s = sitio_falso(_reglas(("id -u ", 1, "")))
-    with pytest.raises(WieError, match="uid"):
-        undo.Copia.crear(s, "update")
 
 
 # --- 5. Observaciones ------------------------------------------------------
@@ -1595,11 +1542,15 @@ _NGINX = {"id": 3, "ruta": "/etc/nginx/x.conf", "real": "/etc/nginx/x.conf", "ex
 
 def _foto(codigo="200", carga=""):
     pagina = snapshot.Pagina("https://ejemplo.com/", codigo, 5000, False, "", "local")
-    return snapshot.Foto([pagina], carga)
+    return snapshot.Foto([pagina], carga, pagina.url if codigo == "200" else "")
 
 
-def _web(monkeypatch, *manifiestos, reglas=(), permisos=_PERMISOS, antes=None, despues=None):
-    """Un VPS falso con esas copias. La foto de la web se apunta como «FOTO»."""
+def _web(monkeypatch, *manifiestos, reglas=(), permisos=_PERMISOS, antes=None, despues=None,
+         ahora=None):
+    """Un VPS falso con esas copias. La foto de la web se apunta como «FOTO».
+
+    `ahora` es la que se toma de cero después de restaurar; si falta, `despues`.
+    """
     salida = "".join(
         f"WIE\t{_FECHA if not i else f'20261201-00000{i}'}\t12\t{json.dumps(m)}\n"
         for i, m in enumerate(manifiestos)
@@ -1610,9 +1561,16 @@ def _web(monkeypatch, *manifiestos, reglas=(), permisos=_PERMISOS, antes=None, d
         ('m="$d/manifiesto.json"', 0, salida),
         *_reglas(("WIE\\tobjetos", 0, "WIE\tobjetos\tvaciada\n")),
     ])
+    de_cero = []
+
     def tomar(s, urls=None):
-        foto = antes if urls is None else despues
-        s.remoto.run("echo FOTO antes" if urls is None else f"echo FOTO despues {' '.join(urls)}")
+        if urls is None:
+            de_cero.append(True)
+            foto = antes if len(de_cero) == 1 else despues if ahora is None else ahora
+            s.remoto.run("echo FOTO antes" if len(de_cero) == 1 else "echo FOTO ahora")
+        else:
+            foto = despues
+            s.remoto.run(f"echo FOTO despues {' '.join(urls)}")
         if isinstance(foto, BaseException):
             raise foto
         return foto or _foto()
@@ -1954,15 +1912,191 @@ def test_undo_un_segundo_ctrl_c_antes_de_restaurar_cancela(monkeypatch):
     assert not any(o in x for x in hechas for o in ("-xpzf", "mkdir", "db import", "db export"))
 
 
+def _ordenes_ssh(monkeypatch, remoto):
+    """El `_Remoto` de siempre sobre las reglas del falso: (envoltorio, script) de cada orden."""
+    ordenes, falso = [], remoto.run
+
+    def ssh(comando, **kw):
+        orden = shlex.split(comando[-1])
+        r = falso(orden[-1], entrada=kw["input"])
+        ordenes.append((orden[:-1], orden[-1]))
+        return subprocess.CompletedProcess(comando, r.returncode, r.stdout.encode(), b"")
+
+    monkeypatch.setattr(im.subprocess, "run", ssh)
+    remoto.run = partial(im._Remoto.run, remoto)
+    return ordenes
+
+
+_COMO_ROOT = _PERMISOS.replace("WIE\tme\tdeploy", "WIE\tme\troot").replace(
+    "WIE\tsudo_owner\tyes", "WIE\tsudo_owner\tno"
+)
+
+
 def test_undo_entrando_como_root_todo_lo_del_sitio_va_como_su_dueno(monkeypatch):
-    permisos = _PERMISOS.replace("WIE\tme\tdeploy", "WIE\tme\troot").replace(
-        "WIE\tsudo_owner\tyes", "WIE\tsudo_owner\tno"
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS), permisos=_COMO_ROOT)
+    ordenes = _ordenes_ssh(monkeypatch, remoto)
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    assert remoto.modo == "runuser"
+    del_sitio = [(envoltorio, x) for envoltorio, x in ordenes if "WPBIN=" in x]
+    for envoltorio, script in del_sitio:
+        assert envoltorio == ["runuser", "-u", "www-data", "--", "sh", "-c"], script
+        assert "cd /\n" in script and "--allow-root" not in script
+    hechas = "".join(x for _, x in del_sitio)
+    for parte in ("db import", "-xpzf", "FOTO antes", "FOTO despues", "WIE\\tobjetos",
+                  "is-installed --network"):
+        assert parte in hechas
+    for envoltorio, script in ordenes:
+        if "WPBIN=" not in script:
+            assert envoltorio == ["sh", "-c"] and "wpx" not in script
+
+
+def test_undo_con_un_sitio_de_root_no_lista_ni_toca_nada(monkeypatch):
+    remoto = _web(
+        monkeypatch, _manifiesto(_PLUGIN), permisos=_COMO_ROOT,
+        reglas=[("id -u -- ", 0, "WIE\tuid\t0\nWIE\thome\t/root\nWIE\trunuser\tyes\n")],
     )
-    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), permisos=permisos)
-    assert _undo(entrada="1\ns\n").exit_code == 0
-    assert remoto.modo == "root"
-    ordenes = [x for x in _tras_listar(remoto) if "FOTO" in x or "WIE\\tobjetos" in x]
-    assert len(ordenes) == 3 and all(x.startswith("command -v runuser") for x in ordenes)
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 1 and "uid 0" in r.output
+    assert not any('m="$d/manifiesto.json"' in x or "wpx " in x for x, _ in remoto.llamadas)
+
+
+# Sin foto de antes, o con la portada sin verse
+
+
+@pytest.mark.parametrize("antes", [WieError("se cortó."), KeyboardInterrupt()])
+@pytest.mark.parametrize("codigo, dicho", [
+    ("200", "no sé si algo ha empeorado"),
+    ("500", "La web no se ve bien: / responde 500"),
+])
+def test_undo_sin_foto_de_antes_mira_igualmente_como_responde(monkeypatch, antes, codigo, dicho):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), antes=antes, ahora=_foto(codigo))
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2, r.output
+    assert dicho in r.output and "La web no ha empeorado" not in r.output
+    # Avisa antes de empezar a mirar, que puede tardar.
+    assert r.output.index("Restaurada") < r.output.index("Miro cómo responde") < r.output.index(dicho)
+    scripts = _tras_listar(remoto)
+    assert _indice(scripts, "-xpzf") < _indice(scripts, "FOTO ahora")
+    assert not any("FOTO despues" in x for x in scripts)
+
+
+@pytest.mark.parametrize("ahora, dicho", [
+    (WieError("se cortó otra vez."), "se cortó otra vez."),
+    (snapshot.Foto([], ""), "no se han podido mirar"),
+    (_foto(carga="código 255: Fatal error"), "WordPress no carga: código 255"),
+])
+def test_undo_sin_foto_de_antes_dice_lo_que_no_va(monkeypatch, ahora, dicho):
+    _web(monkeypatch, _manifiesto(_PLUGIN), antes=WieError("se cortó."), ahora=ahora)
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and dicho in r.output and "Restaurada" in r.output
+    assert "La web responde" not in r.output
+
+
+@pytest.mark.parametrize("antes", [WieError("se cortó."), _foto("500")])
+def test_undo_no_da_por_buena_una_portada_que_solo_contesta_por_dns(monkeypatch, antes):
+    pagina = snapshot.Pagina("https://ejemplo.com/", "200", 5000, False, "", "dns")
+    _web(monkeypatch, _manifiesto(_PLUGIN), antes=antes,
+         ahora=snapshot.Foto([pagina], "", pagina.url))
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "/ solo contesta por DNS" in r.output
+    assert "La web responde" not in r.output and "La web no ha empeorado" not in r.output
+
+
+def test_undo_con_la_portada_sin_verse_antes_compara_y_vuelve_a_mirar(monkeypatch):
+    mal = snapshot.Foto(
+        [snapshot.Pagina("https://ejemplo.com/", "503", 10, False, "", "local")], ""
+    )
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), antes=_foto("301"), despues=mal, ahora=_foto())
+    r = _undo(entrada="1\ns\n")
+    # Las mismas páginas dicen qué ha empeorado; la foto nueva, si la portada se ve.
+    assert r.exit_code == 2 and "/ responde 503 (antes 301)" in r.output
+    scripts = _tras_listar(remoto)
+    assert _indice(scripts, "FOTO despues") < _indice(scripts, "FOTO ahora")
+
+
+def _foto_de_verdad(monkeypatch, *, via="local"):
+    """`tomar` de verdad: la portada da 500; restaurada, redirige a /es/, que carga."""
+    tomar = snapshot.tomar
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN))
+    monkeypatch.setattr(snapshot, "tomar", tomar)
+
+    def paginas():
+        restaurada = any("-xpzf" in x for x, _ in remoto.llamadas)
+        salida = ""
+        for url in remoto.llamadas[-1][1].decode().splitlines():
+            codigo, destino, por = "500", "", "local"
+            if restaurada and "/es/" in url:
+                codigo, por = "200", via
+            elif restaurada and url.startswith("https://ejemplo.com/?"):
+                codigo, destino = "301", "https://ejemplo.com/es/"
+            salida += f"WIE\turl\t{codigo}\t5000\tno\t\t{por}\t{destino}\t{url}\n"
+        return salida
+
+    remoto.reglas[:0] = [
+        ("command -v curl", 0, paginas),
+        ("WIE_CARGA_OK", 0, "WIE_CARGA_OK"),
+    ]
+    return remoto
+
+
+def test_undo_una_portada_que_vuelve_a_redirigir_a_una_pagina_que_carga_queda_arreglada(monkeypatch):
+    _foto_de_verdad(monkeypatch)
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    assert "La web no ha empeorado" in r.output and "responde 301" not in r.output
+    assert "antes de cambiar nada" not in r.output
+
+
+def test_undo_si_esa_pagina_solo_contesta_por_dns_no_queda_arreglada(monkeypatch):
+    _foto_de_verdad(monkeypatch, via="dns")
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "La web no se ve bien" in r.output
+
+
+# Ctrl+C
+
+
+def _cortar():
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("cuando", ['m="$d/manifiesto.json"', "WIE\\talmacen"])
+def test_undo_delete_interrumpido_al_listar_no_habla_de_borrar_a_medias(monkeypatch, cuando):
+    _web(monkeypatch, _manifiesto(_PLUGIN, _DE_ROOT), reglas=[(cuando, 0, _cortar)])
+    r = _undo("--delete", entrada="1\ns\n")
+    assert r.exit_code == 2, r.output
+    assert "Interrumpido: no se ha borrado nada." in r.output and "a medio borrar" not in r.output
+
+
+def test_undo_delete_interrumpido_al_borrar_avisa_de_que_puede_quedar_a_medias(monkeypatch):
+    _web(monkeypatch, _manifiesto(_PLUGIN), reglas=[('rm -rf "$B"', 0, _cortar)])
+    r = _undo("--delete", entrada="1\ns\n")
+    assert r.exit_code == 1 and "a medio borrar" in r.output and "puede seguir" in r.output
+    assert _historial() == []
+
+
+def test_undo_json_interrumpido_escribe_por_stderr(monkeypatch):
+    _web(monkeypatch, _manifiesto(_PLUGIN), reglas=[('m="$d/manifiesto.json"', 0, _cortar)])
+    r = _undo("--json")
+    assert r.exit_code == 2 and r.stdout == ""
+    assert "Interrumpido" in r.stderr
+
+
+def test_undo_interrumpido_importando_pide_vaciar_la_cache_al_terminar(monkeypatch):
+    _web(monkeypatch, _manifiesto(_TABLAS), reglas=[("db import", 0, _cortar)])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 1, r.output
+    assert "puede seguir en el servidor" in r.output
+    assert "Cuando termine, vacía la caché del sitio" in r.output
+
+
+@pytest.mark.parametrize("cuando", ["db export", "-xpzf"])
+def test_undo_interrumpido_fuera_de_la_importacion_no_pide_vaciar(monkeypatch, cuando):
+    _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS) if cuando == "db export"
+         else _manifiesto(_TABLAS, _PLUGIN), reglas=[(cuando, 0, _cortar)])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 1 and "vacía la caché" not in r.output
 
 
 # Borrar
@@ -1994,15 +2128,8 @@ def test_undo_sale_en_la_ayuda():
     assert "wie undo" in r.output
 
 
-def test_como_root_la_foto_conserva_el_limite(monkeypatch):
-    s = sitio_falso(_reglas())
-    s.remoto.modo = "root"
-    limites, falso = [], s.remoto.run
-
-    def run(script, *, timeout=None, **kwargs):
-        limites.append((script, timeout))
-        return falso(script, timeout=timeout, **kwargs)
-
-    s.remoto.run = run
-    undo._del_dueno(s).remoto.run("echo hola", timeout=75)
-    assert [(x.startswith("command -v runuser"), t) for x, t in limites] == [(True, 75)]
+def test_undo_si_wordpress_deja_de_cargar_en_la_segunda_mirada_se_dice(monkeypatch):
+    _web(monkeypatch, _manifiesto(_PLUGIN), antes=_foto("301"), despues=_foto(),
+         ahora=_foto(carga="código 255: Fatal error"))
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "WordPress no carga: código 255" in r.output

@@ -30,6 +30,7 @@ _MAX_TIME = 30  # el `--max-time` de curl; cada página admite dos intentos
 _TOPE_FOTO = 300  # todas las páginas juntas, como mucho
 _MARGEN = 15  # lo que se espera aquí de más, para que corte antes el servidor
 _AGOTADO = (124, 137)  # códigos de `timeout`: con TERM y con KILL
+_MUERTO = 137  # también el de un proceso que el servidor mata por falta de memoria
 _VACIA = 100  # bytes: ninguna portada de verdad es tan corta
 # `curl` trataría `[]` y `{}` como patrones y pediría muchas URL de una.
 _PROHIBIDOS = frozenset(" \\[]{}")
@@ -103,7 +104,8 @@ def _wp(s: Sitio, orden: str, *, entrada: bytes | None = None):
     )
     r = s.remoto.run(limitada, entrada=entrada, timeout=_LIMITE_WP + _MARGEN)
     if r.returncode in _AGOTADO:
-        raise WieError(f"tardó más de {_LIMITE_WP} s en el servidor.")
+        memoria = ", o este lo mató por falta de memoria" if r.returncode == _MUERTO else ""
+        raise WieError(f"tardó más de {_LIMITE_WP} s en el servidor{memoria}.")
     return r
 
 
@@ -323,8 +325,8 @@ def _de_antes(s: Sitio) -> tuple[list[Pagina], str]:
     vista = portada if portada.codigo[0] == "2" else _tras_redirigir(s, portada, pedidas)
     if vista is None:
         _aviso_echo(
-            "Aviso: antes de cambiar nada la portada no se veía (solo errores o "
-            "redirecciones): después no podré comprobar si funciona. Mírala a mano.",
+            "Aviso: la portada no se veía (solo errores o redirecciones): no podré comprobar "
+            "si funciona. Mírala a mano.",
             err=True,
         )
     elif vista.url not in {p.url for p in paginas}:
@@ -373,6 +375,18 @@ def mal_portada(antes: Foto, despues: Foto) -> str:
         return f'{ruta} muestra "{finding.limpio(nueva.error)}"'
     if nueva.bytes < _VACIA:
         return f"{ruta} responde {nueva.codigo} pero está vacía"
+    return ""
+
+
+def mal_sin_antes(foto: Foto) -> str:
+    """Como `mal_portada` cuando no hay con qué comparar: además tiene que contestar este servidor."""
+    mal = mal_portada(foto, foto)
+    if mal:
+        return mal
+    portada = foto.paginas[0]
+    url = _sin_azar(foto.portada or portada.url)
+    if any(p.via == "dns" for p in foto.paginas if p is portada or _sin_azar(p.url) == url):
+        return f"{_ruta(url)} solo contesta por DNS, quizá desde otro servidor"
     return ""
 
 

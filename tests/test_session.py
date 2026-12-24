@@ -25,14 +25,22 @@ _INFO = (
 )
 
 
+# Lo que se mira del dueño antes de ejecutar WordPress.
+_DUENO = "WIE\tuid\t33\nWIE\thome\t/var/www\nWIE\trunuser\tyes\n"
+_DE_ROOT = _PERMISOS.replace("WIE\tme\tdeploy", "WIE\tme\troot").replace(
+    "WIE\tsudo_owner\tyes", "WIE\tsudo_owner\tno"
+)
+
+
 _SIN_CONSTANTE = "Error: The constant 'MULTISITE' is not defined in the 'wp-config.php' file.\n"
 
 
 def _reglas(*, multisitio=False, permisos=_PERMISOS, info=_INFO, candidatos=_CANDIDATO,
-            constante=(1, _SIN_CONSTANTE)):
+            constante=(1, _SIN_CONSTANTE), dueno=_DUENO):
     return [
         ("CANDIDATE", 0, candidatos),
         ("sudo_owner=", 0, permisos),
+        ("id -u -- ", 0, dueno),
         ("prefix_line", 0, info),
         ("is-installed --network", 0 if multisitio else 1, ""),
         ("config get MULTISITE", *constante),
@@ -66,6 +74,28 @@ def test_abrir_sitio_entrega_el_sitio_y_cierra(monkeypatch):
         assert cerradas == []
     assert cerradas == ["u@vps"]
     assert "--skip-plugins --skip-themes" in remoto.llamadas[-1][0]
+
+
+def test_entrando_como_root_el_sitio_se_abre_con_runuser(monkeypatch):
+    remoto, _ = _simular_ssh(monkeypatch, _reglas(permisos=_DE_ROOT))
+    with _abrir() as s:
+        assert (s.remoto.modo, s.remoto.home, s.root) == ("runuser", "/var/www", True)
+    assert "ALLOWROOT=\n" in remoto.cabecera()
+
+
+@pytest.mark.parametrize("escribe", [False, True])
+@pytest.mark.parametrize("dueno, motivo", [
+    ("WIE\tuid\t0\nWIE\thome\t/root\nWIE\trunuser\tyes\n", "uid 0"),
+    ("WIE\tuid\t33\nWIE\thome\t/var/www\n", "falta runuser"),
+])
+def test_tambien_los_que_solo_miran_se_niegan(monkeypatch, capsys, dueno, motivo, escribe):
+    remoto, cerradas = _simular_ssh(monkeypatch, _reglas(permisos=_DE_ROOT, dueno=dueno))
+    with pytest.raises(typer.Exit) as salida:
+        with _abrir(as_json=True, escribe=escribe):
+            pytest.fail("ha abierto el sitio")
+    _comprobar_error_json(capsys, salida, motivo)
+    assert cerradas == ["u@vps"]
+    assert not any("prefix_line" in x or "wpx " in x for x, _ in remoto.llamadas)
 
 
 def test_sin_wo_ni_root(monkeypatch):
@@ -395,7 +425,7 @@ def test_sin_dominio_en_la_ruta_elegida_de_la_lista_se_confirma(monkeypatch, res
             with _abrir(sitio="ejemplo.com", escribe=True):
                 pytest.fail("ha abierto un sitio rechazado")
         assert salida.value.exit_code == 2
-        assert len(remoto.llamadas) == 3  # buscar, permisos y leer `home`; nada más
+        assert len(remoto.llamadas) == 4  # buscar, permisos, dueño y leer `home`; nada más
     assert _CPANEL in preguntas[1] and "«ejemplo.com»" in preguntas[1]
 
 
