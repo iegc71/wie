@@ -116,7 +116,7 @@ echo s | wie salva programar "$DESTINO" -i "$CLAVE" --sitio prueba.test \
   --destino /mnt/salvas/wie-salvas --hora 03:00
 systemctl is-active wie-salva.timer
 sudo test -x /usr/local/lib/wie/restic
-wie salva estado "$DESTINO" -i "$CLAVE"
+wie backup status "$DESTINO" -i "$CLAVE"
 
 paso "El servicio de systemd hace la salva como lo hará de noche"
 sudo systemctl start wie-salva.service
@@ -170,9 +170,19 @@ printf '1\ns\n' | wie undo "$DESTINO" prueba.test -i "$CLAVE" 2>&1 | tee undo.lo
 [ "$(sudo stat -c %U "$PLUGIN/wie-ci.php")" = www-data ]
 [ "$(wpp option get wie_ci)" = antes ]
 
-paso "exportar"
+paso "sites: el sitio queda guardado, se entra solo por el dominio y se olvida"
+wie sites list --json | tee sites.json
+grep -q '"prueba.test"' sites.json
+# Sin servidor ni clave: salen de lo guardado. Con --json solo lista las copias.
+wie undo prueba.test --json | tee copias.json
+grep -q 'prueba.test' copias.json
+echo s | wie sites forget prueba.test
+wie sites list --json | tee sites.json
+if grep -q '"prueba.test"' sites.json; then exit 1; fi
+
+paso "export"
 mkdir -p "$RUNNER_TEMP/salida"
-printf 'origen.test\n%s\n' "$RUNNER_TEMP/salida" | wie exportar "$DESTINO" -i "$CLAVE"
+printf 'origen.test\n%s\n' "$RUNNER_TEMP/salida" | wie export "$DESTINO" -i "$CLAVE"
 ZIP="$RUNNER_TEMP/salida/origen.test.zip"
 test -s "$ZIP"
 
