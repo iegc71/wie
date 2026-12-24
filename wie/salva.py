@@ -675,6 +675,10 @@ def restaurar(
                 "Lo cambiado después de esa fecha (entradas, pedidos, formularios, usuarios) dejará de "
                 "verse. Antes se hace una salva puntual de como está ahora."
             )
+            _secundario_echo(
+                "Si el sitio usa Redis Object Cache sin prefijo propio, se añadirá "
+                f"WP_REDIS_PREFIX «{nombre}:» a wp-config.php."
+            )
             confirmado = _si("¿Restaurar ahora? [s/n]")
         except (KeyboardInterrupt, _SalvaError):
             try:

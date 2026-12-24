@@ -1017,3 +1017,101 @@ def test_sh_runuser_mira_el_dueno_y_actua_como_el(tmp_path, monkeypatch, hay_run
     assert remoto.home == str(casa)
     r = remoto.run('printf "%s|%s" "$HOME" "$PWD"', sitio=False)
     assert r.stdout == f"como www-data\n{casa}|/"
+
+
+# --- Cachés al importar: solo las de este sitio -----------------------------
+
+
+def _remoto_de_caches(*antes, objetos="vaciada", paginas="WIE\tnginx\t3\nWIE\tpaginas_redis\t2\n"):
+    token = {}
+
+    class _Con(RemotoFalso):
+        def run(self, script, **kw):
+            if "wp_cache_set" in script:
+                token["v"] = script.split('"wie_prueba", "')[1].split('"')[0]
+            return super().run(script, **kw)
+
+    return _Con([
+        *antes,
+        ("WIE_P", 0, f"WIE\tobjetos\t{objetos}\n"),
+        ("grep -alE", 0, paginas),
+        ("wp_cache_set", 0, "EXT"),
+        ("wp_cache_get", 0, lambda: token["v"]),
+    ])
+
+
+def _scripts(remoto):
+    return [s for s, _ in remoto.llamadas]
+
+
+@pytest.mark.parametrize("modo, wo", [("sudo", True), ("root", True), ("sudo", False)])
+def test_al_importar_se_vacia_solo_este_sitio_y_se_prueba_redis(capsys, modo, wo):
+    remoto = _remoto_de_caches()
+    resultado = im._caches_y_redis(remoto, _plan(modo=modo, wo=wo))
+    scripts = _scripts(remoto)
+    [objetos] = [s for s in scripts if "WIE_P" in s]
+    assert "D=destino.com\nPONER=yes\n" in objetos
+    # Ningún vaciado fuera del script que mira antes si es seguro.
+    assert not [s for s in scripts if "cache flush" in s and s != objetos]
+    assert not any("flushall" in s or "flushdb" in s or "wo clean" in s for s in scripts)
+    [paginas] = [s for s in scripts if "grep -alE" in s]
+    assert "D=destino.com\n" in paginas and "redis-cli" in paginas and "wpx" not in paginas
+    assert resultado["redis"] == "persistente" and resultado["avisos"] == []
+    salida = capsys.readouterr().out
+    assert "nginx: 3 páginas" in salida and "páginas en Redis: 2" in salida
+
+
+def test_al_importar_sin_root_se_muestra_la_orden_de_las_paginas():
+    remoto = _remoto_de_caches()
+    resultado = im._caches_y_redis(remoto, _plan(sudo_root=False))
+    assert not any("grep -alE" in s for s in _scripts(remoto))
+    [aviso] = resultado["avisos"]
+    assert "root" in aviso and "redis-cli --scan --pattern 'nginx-cache:http*destino.com/*'" in aviso
+
+
+@pytest.mark.parametrize("estado, dicho", [
+    ("ajena", "de otro plugin"), ("fallo", "No he podido vaciar la caché de objetos"),
+    ("sin_prefijo", "no tiene prefijo"),
+])
+def test_al_importar_si_no_se_vacia_la_cache_de_objetos_queda_avisado(estado, dicho):
+    resultado = im._caches_y_redis(_remoto_de_caches(objetos=estado), _plan())
+    [aviso] = resultado["avisos"]
+    assert dicho in aviso
+
+
+def test_al_importar_si_las_paginas_no_contestan_se_avisa_y_no_se_corta():
+    remoto = _remoto_de_caches(paginas="")
+    [aviso] = im._caches_y_redis(remoto, _plan())["avisos"]
+    assert "páginas" in aviso and "destino\\.com" in aviso
+
+
+def test_los_avisos_de_las_caches_salen_al_terminar_la_importacion(monkeypatch, capsys):
+    monkeypatch.setattr(
+        im, "_aplicar", lambda *a: {"cache": {"avisos": ["la caché quedó sin vaciar"]}}
+    )
+    respuestas(monkeypatch, "n")
+    im._ejecutar(RemotoFalso([]), _plan(ip=None, wo=False), None)
+    salida = capsys.readouterr()
+    todo = salida.out + salida.err
+    assert todo.index("Listo:") < todo.index("la caché quedó sin vaciar")
+
+
+def test_al_fallar_redis_no_se_muestra_el_error_de_wordpress(capsys):
+    """Puede llevar el prefijo de Redis, que sale de una clave."""
+    remoto = _remoto_de_caches()
+    remoto.reglas.insert(0, ("wp_cache_set", 255, "PHP Fatal error: CLAVE-SECRETA:alloptions"))
+    resultado = im._caches_y_redis(remoto, _plan())
+    salida = capsys.readouterr()
+    assert resultado["redis"] == "sin_persistir"
+    assert "CLAVE-SECRETA" not in salida.out + salida.err
+
+
+@pytest.mark.parametrize("posts, limpio", [(3, True), (4, False)])
+def test_el_json_del_plan_dice_si_el_vps_esta_limpio(posts, limpio):
+    respaldo = im.Respaldo(
+        zip_path=Path("copia.zip"), sql_member="db.sql", sql_gz=False, sql_bytes=1,
+        tables=["wp_options"], prefix="wp_", site_url=None, wp_content_member=None,
+        wp_content_files=1, wp_content_bytes=1, upload_bytes=1,
+    )
+    vps = im._plan_json(_plan(posts=posts), respaldo)["vps"]
+    assert vps["vps_clean"] is limpio and "clean" not in vps

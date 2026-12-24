@@ -1102,8 +1102,8 @@ def _probar_redis(remoto: _Remoto) -> tuple[str, str]:
         "wpx eval 'echo wp_using_ext_object_cache() ? \"EXT\" : \"NO\"; "
         f"wp_cache_set(\"wie_prueba\", \"{token}\", \"wie\", 300);' {_WP_RAPIDO}"
     )
-    if escribe.returncode != 0:
-        return "sin_persistir", _detalle(escribe)
+    if escribe.returncode != 0:  # sin su mensaje: puede llevar el prefijo de Redis
+        return "sin_persistir", "WordPress falló al escribir en la caché"
     if "EXT" not in escribe.stdout:
         return "no_usa", "WordPress no usa una caché de objetos externa"
     lee = remoto.run(
@@ -1154,6 +1154,96 @@ def _vaciar_objetos(remoto: _Remoto, dominio: str, poner_prefijo: bool = False) 
     return _parse_claves(r.stdout).get("objetos", "fallo")
 
 
+# Lo que se avisa cuando `_vaciar_objetos` no ha podido vaciar.
+_SIN_VACIAR = {
+    "sin_prefijo": "Redis no tiene prefijo: no he vaciado la caché de objetos, porque vaciaría "
+    "las de otros sitios. Pon un WP_REDIS_PREFIX propio en su wp-config.php.",
+    "ajena": "La caché de objetos es de otro plugin (object-cache.php): no la he vaciado. "
+    "Vacíala desde ese plugin.",
+    "fallo": "No he podido vaciar la caché de objetos: comprueba en el servidor que Redis "
+    "responde y que WordPress carga.",
+}
+
+
+# Las páginas de $D, con o sin www, y de ningún otro sitio: la zona de nginx y la base de
+# Redis son de todo el servidor. La clave es <esquema><método><host><uri>; la «/» final deja
+# fuera a ejemplo.com.mx. De cada fichero manda su primera línea KEY: el cuerpo de una página
+# de otro sitio puede imitarla. Solo necesita D: va como root, sin la cabecera del sitio.
+_PAGINAS_SCRIPT = r"""
+Z=/var/run/nginx-cache
+E=$(printf %s "$D" | sed 's/\./\\./g')
+P="^KEY: https?(GET|HEAD)(www\.)?$E/"
+if [ -d "$Z" ]; then
+  n=$(find "$Z" -type f -exec grep -alE -m1 "$P" {} + 2>/dev/null \
+    | while IFS= read -r f; do
+        grep -a -m1 '^KEY: ' "$f" | grep -qE "$P" && rm -f -- "$f" && echo x
+      done | wc -l | tr -d ' ')
+  printf 'WIE\tnginx\t%s\n' "$n"
+else
+  printf 'WIE\tnginx\tno\n'
+fi
+if ! grep -q 'include common/redis-php' "/etc/nginx/sites-available/$D" 2>/dev/null; then
+  printf 'WIE\tpaginas_redis\tno\n'
+elif [ "$(redis-cli ping 2>/dev/null)" = PONG ] \
+    && claves=$(redis-cli --scan --pattern "nginx-cache:http*$D/*" 2>/dev/null); then
+  n=$(printf '%s\n' "$claves" | grep -E "^nginx-cache:https?(GET|HEAD)(www\.)?$E/" \
+    | while IFS= read -r k; do [ "$(redis-cli unlink "$k" </dev/null)" = 1 ] && echo x; done \
+    | wc -l | tr -d ' ')
+  printf 'WIE\tpaginas_redis\t%s\n' "$n"
+else
+  printf 'WIE\tpaginas_redis\tfallo\n'
+fi
+"""
+
+# Segundos para las órdenes que recorren las cachés del servidor.
+_LIMITE_SERVIDOR = 300
+
+
+def _a_mano(dominio: str, *, nginx: bool, redis: bool) -> str:
+    """Las órdenes para borrar en el servidor las páginas de ese dominio, y solo esas."""
+    escapado = dominio.replace(".", "\\.")  # ya pasó _DOMINIO_RE: no lleva nada más que escapar
+    clave = rf"https?(GET|HEAD)(www\.)?{escapado}/"
+    ordenes = []
+    if nginx:
+        ordenes.append(
+            "sudo find /var/run/nginx-cache -type f -exec sh -c "
+            f"""'grep -am1 "^KEY: " "$1" | grep -qE "^KEY: {clave}"' _ {{}} \\; -delete"""
+        )
+    if redis:
+        ordenes.append(
+            f"redis-cli --scan --pattern 'nginx-cache:http*{dominio}/*' "
+            f"| grep -E '^nginx-cache:{clave}' | xargs -r -d '\\n' redis-cli unlink"
+        )
+    return "En el servidor:" + "".join(f"\n  {orden}" for orden in ordenes)
+
+
+def _vaciar_paginas_de(remoto: _Remoto, dominio: str) -> tuple[list[str], str]:
+    """Como root, borra las páginas de nginx y de Redis de ese dominio.
+
+    Devuelve lo borrado y, si algo no se pudo, el aviso con las órdenes a mano.
+    """
+    try:
+        r = remoto.como_root(
+            f"D={shlex.quote(dominio)}\n" + _PAGINAS_SCRIPT, timeout=_LIMITE_SERVIDOR
+        )
+        claves = _parse_claves(r.stdout)
+    except _ImportarError:
+        claves = {}
+    nginx, redis = claves.get("nginx", ""), claves.get("paginas_redis", "")
+    hecho = []
+    if nginx.isdecimal():
+        hecho.append(f"nginx: {nginx} {'página' if nginx == '1' else 'páginas'}")
+    if redis.isdecimal():
+        hecho.append(f"páginas en Redis: {redis}")
+    falta_nginx = nginx != "no" and not nginx.isdecimal()
+    falta_redis = redis != "no" and not redis.isdecimal()
+    if not (falta_nginx or falta_redis):
+        return hecho, ""
+    return hecho, "No he podido vaciar las páginas guardadas. " + _a_mano(
+        dominio, nginx=falta_nginx, redis=falta_redis
+    )
+
+
 def _comprobar_carga(remoto: _Remoto) -> dict:
     """¿Carga WordPress con el wp-content importado? Si no, ofrece apagar drop-ins.
 
@@ -1189,22 +1279,40 @@ def _comprobar_carga(remoto: _Remoto) -> dict:
 
 
 def _caches_y_redis(remoto: _Remoto, plan: Plan) -> dict:
-    """Vacía todas las cachés y prueba Redis con datos reales."""
+    """Vacía las cachés de este sitio, y de ningún otro, y prueba Redis con datos reales.
+
+    Lo que no se pueda vaciar queda en `avisos`, para decirlo al terminar.
+    """
     resultado: dict = {}
     _texto_echo("Vaciando cachés y probando Redis")
+    avisos: list[str] = []
+    vaciado = []
 
-    remoto.run(f"wpx cache flush {_WP_RAPIDO}")
+    # Las tablas se han importado por debajo de WordPress: si falta, se pone el prefijo.
+    objetos = _vaciar_objetos(remoto, plan.domain, poner_prefijo=True)
+    if objetos in ("vaciada", "sin_persistente"):
+        vaciado.append("caché de objetos")
+    elif objetos == "prefijo_nuevo":
+        vaciado.append("caché de objetos (con un prefijo de Redis nuevo en wp-config.php)")
+    else:
+        avisos.append(_SIN_VACIAR.get(objetos, _SIN_VACIAR["fallo"]))
     remoto.run(f"wpx transient delete --all {_WP_RAPIDO}")
     remoto.run('[ -d "$R/wp-content/et-cache" ] && find "$R/wp-content/et-cache" -mindepth 1 -delete; true')
-    if plan.wo and plan.sudo_root:
-        prefijo = "" if plan.modo == "root" else "sudo -n "
-        limpio = remoto.run(f"{prefijo}wo clean --all", como_dueno=False, sitio=False)
-        resultado["wo_clean"] = limpio.returncode == 0
-    _secundario_echo(
-        "Cachés vaciadas: caché de objetos, transients, et-cache"
-        + (" y WordOps (nginx, opcache, Redis)" if resultado.get("wo_clean") else "")
-        + "."
-    )
+    vaciado += ["transients", "et-cache"]
+
+    dominio = plan.domain.lower()
+    if plan.modo == "root" or plan.sudo_root:
+        borradas, aviso = _vaciar_paginas_de(remoto, dominio)
+        vaciado += borradas
+        if aviso:
+            avisos.append(aviso)
+    elif plan.wo:
+        avisos.append(
+            "No he vaciado las páginas guardadas: wie necesita root. "
+            + _a_mano(dominio, nginx=True, redis=True)
+        )
+    _secundario_echo(f"Cachés vaciadas: {', '.join(vaciado)}.")
+    resultado["avisos"] = avisos
 
     estado, detalle = _probar_redis(remoto)
     resultado["redis"] = estado
@@ -1984,7 +2092,7 @@ def _plan_json(plan: Plan, respaldo: Respaldo) -> dict:
             "home": plan.vps_home,
             "posts_and_pages": plan.posts,
             "users": plan.users,
-            "clean": plan.limpio,
+            "vps_clean": plan.limpio,
             "free_bytes": plan.free_bytes,
             "wordops": plan.wo,
             "redis": plan.redis,
@@ -2016,7 +2124,8 @@ def _mostrar_resumen(plan: Plan, respaldo: Respaldo) -> None:
         f"6. Administrador nuevo: {plan.admin_login} ({plan.admin_email})"
         if plan.admin_login
         else "6. Administrador nuevo: no",
-        "7. Comprobar que WordPress carga, vaciar cachés y probar Redis",
+        "7. Comprobar que WordPress carga, vaciar las cachés de este sitio y probar Redis "
+        f"(si Redis Object Cache no tiene prefijo, se añade WP_REDIS_PREFIX «{plan.domain}:»)",
         "8. Probar el sitio contra la IP del VPS y revisar el DNS",
         f"Para revertir quedan {plan.backups_dir} y {plan.initial_name}.",
     ]
@@ -2086,6 +2195,8 @@ def _ejecutar(remoto: _Remoto, plan: Plan, respaldo: Respaldo) -> None:
         )
         _exito_echo("Respaldo inicial y wp-content-initial borrados.")
     _exito_echo(f"Listo: {plan.domain} importado en el VPS.")
+    for aviso in hecho.get("cache", {}).get("avisos", []):
+        _aviso_echo(aviso)
 
 
 def _intentar_revertir(

@@ -13,7 +13,16 @@ import typer
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
 from wie.cli import _aviso_echo, _error_echo, _exito_echo, _texto_echo, app
 from wie import finding, snapshot  # módulos: pueden estar aún a medio importar
-from wie.importar import _WP_RAPIDO, _parse_claves, _si, _vaciar_objetos
+from wie.importar import (
+    _LIMITE_SERVIDOR,
+    _SIN_VACIAR,
+    _WP_RAPIDO,
+    _a_mano,
+    _parse_claves,
+    _si,
+    _vaciar_objetos,
+    _vaciar_paginas_de,
+)
 from wie.importar import _ImportarError as WieError  # una sola clase de error
 
 if TYPE_CHECKING:
@@ -119,39 +128,6 @@ D="$R/wp-content/et-cache"
 find "$D" -mindepth 1 -delete && printf 'WIE\tdivi\tyes\n'
 """
 
-# Las páginas de $D, con o sin www, y de ningún otro sitio: la zona de nginx y la base de
-# Redis son de todo el servidor. La clave es <esquema><método><host><uri>; la «/» final deja
-# fuera a ejemplo.com.mx. De cada fichero manda su primera línea KEY: el cuerpo de una página
-# de otro sitio puede imitarla. Solo necesita D: va como root, sin la cabecera del sitio.
-_PAGINAS_SCRIPT = r"""
-Z=/var/run/nginx-cache
-E=$(printf %s "$D" | sed 's/\./\\./g')
-P="^KEY: https?(GET|HEAD)(www\.)?$E/"
-if [ -d "$Z" ]; then
-  n=$(find "$Z" -type f -exec grep -alE -m1 "$P" {} + 2>/dev/null \
-    | while IFS= read -r f; do
-        grep -a -m1 '^KEY: ' "$f" | grep -qE "$P" && rm -f -- "$f" && echo x
-      done | wc -l | tr -d ' ')
-  printf 'WIE\tnginx\t%s\n' "$n"
-else
-  printf 'WIE\tnginx\tno\n'
-fi
-if ! grep -q 'include common/redis-php' "/etc/nginx/sites-available/$D" 2>/dev/null; then
-  printf 'WIE\tpaginas_redis\tno\n'
-elif [ "$(redis-cli ping 2>/dev/null)" = PONG ] \
-    && claves=$(redis-cli --scan --pattern "nginx-cache:http*$D/*" 2>/dev/null); then
-  n=$(printf '%s\n' "$claves" | grep -E "^nginx-cache:https?(GET|HEAD)(www\.)?$E/" \
-    | while IFS= read -r k; do [ "$(redis-cli unlink "$k" </dev/null)" = 1 ] && echo x; done \
-    | wc -l | tr -d ' ')
-  printf 'WIE\tpaginas_redis\t%s\n' "$n"
-else
-  printf 'WIE\tpaginas_redis\tfallo\n'
-fi
-"""
-
-# Segundos para recorrer la caché de nginx o para `wo clean`.
-_LIMITE_SERVIDOR = 300
-
 _TODO_EL_SERVIDOR = "vacía Redis y nginx de TODOS los sitios y aplicaciones de este servidor"
 
 _SIN_PURGAR = (
@@ -160,15 +136,7 @@ _SIN_PURGAR = (
     "WP_REDIS_PREFIX y WP_REDIS_SELECTIVE_FLUSH en su wp-config.php."
 )
 
-# Lo que se avisa cuando `_vaciar_objetos` no ha podido vaciar.
-_SIN_VACIAR = {
-    "sin_prefijo": "Redis no tiene prefijo: no he vaciado la caché de objetos, porque vaciaría "
-    "las de otros sitios. Pon un WP_REDIS_PREFIX propio en su wp-config.php.",
-    "ajena": "La caché de objetos es de otro plugin (object-cache.php): no la he vaciado. "
-    "Vacíala desde ese plugin.",
-    "fallo": "No he podido vaciar la caché de objetos: comprueba en el servidor que Redis "
-    "responde y que WordPress carga.",
-}
+_PREFIJO_NUEVO = "Redis (prefijo nuevo en wp-config.php)"
 
 # Solo sí o no: el prefijo puede salir de una clave secreta.
 _OBJETOS_PHP = "<?php" + _COMPARTIDO_PHP + r"""
@@ -305,13 +273,16 @@ def _mirar(s: Sitio) -> tuple[dict, list[finding.Hallazgo], bool | None]:
     return capas, hallazgos, compartido
 
 
-def _purgar_plugins(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
-    """Los mensajes de cada fallo se descartan: pueden llevar el prefijo de Redis."""
+def _purgar_plugins(s: Sitio, hecho: list[str], avisos: list[str]) -> bool:
+    """True si no se ha purgado nada porque vaciaría el Redis de otros sitios.
+
+    Los mensajes de cada fallo se descartan: pueden llevar el prefijo de Redis.
+    """
     try:
         datos = _php(s, _PURGAR_PHP, plugins=True)
         if isinstance(datos, dict) and datos.get("redis_compartido") is True:
             avisos.append(_SIN_PURGAR)
-            return
+            return True
         if not (
             isinstance(datos, dict)
             and isinstance(datos.get("hecho"), list)
@@ -320,30 +291,13 @@ def _purgar_plugins(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
             raise WieError("WordPress no respondió como se esperaba.")
     except WieError as exc:
         avisos.append(f"No he podido vaciar las cachés de plugins y maquetadores: {exc}")
-        return
+        return False
     for nombre, visible in _PLUGINS.items():
         if nombre in datos["fallos"]:
             avisos.append(f"{visible} ha fallado al vaciar su caché: vacíala desde WordPress.")
         elif nombre in datos["hecho"]:
             hecho.append(visible)
-
-
-def _a_mano(dominio: str, *, nginx: bool, redis: bool) -> str:
-    """Las órdenes para borrar en el servidor las páginas de ese dominio, y solo esas."""
-    escapado = dominio.replace(".", "\\.")  # ya pasó _DOMINIO_RE: no lleva nada más que escapar
-    clave = rf"https?(GET|HEAD)(www\.)?{escapado}/"
-    ordenes = []
-    if nginx:
-        ordenes.append(
-            "sudo find /var/run/nginx-cache -type f -exec sh -c "
-            f"""'grep -am1 "^KEY: " "$1" | grep -qE "^KEY: {clave}"' _ {{}} \\; -delete"""
-        )
-    if redis:
-        ordenes.append(
-            f"redis-cli --scan --pattern 'nginx-cache:http*{dominio}/*' "
-            f"| grep -E '^nginx-cache:{clave}' | xargs -r -d '\\n' redis-cli unlink"
-        )
-    return "En el servidor:" + "".join(f"\n  {orden}" for orden in ordenes)
+    return False
 
 
 def _vaciar_paginas(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
@@ -361,23 +315,10 @@ def _vaciar_paginas(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
                 + _a_mano(s.dominio, nginx=nginx, redis=redis)
             )
         return
-    try:
-        r = s.remoto.como_root(dominio + _PAGINAS_SCRIPT, timeout=_LIMITE_SERVIDOR)
-        claves = _parse_claves(r.stdout)
-    except WieError:
-        claves = {}
-    nginx, redis = claves.get("nginx", ""), claves.get("paginas_redis", "")
-    if nginx.isdecimal():
-        hecho.append(f"nginx: {nginx} {'página' if nginx == '1' else 'páginas'}")
-    if redis.isdecimal():
-        hecho.append(f"páginas en Redis: {redis}")
-    falta_nginx = nginx != "no" and not nginx.isdecimal()
-    falta_redis = redis != "no" and not redis.isdecimal()
-    if falta_nginx or falta_redis:
-        avisos.append(
-            "No he podido vaciar las páginas guardadas. "
-            + _a_mano(s.dominio, nginx=falta_nginx, redis=falta_redis)
-        )
+    borradas, aviso = _vaciar_paginas_de(s.remoto, s.dominio)
+    hecho.extend(borradas)
+    if aviso:
+        avisos.append(aviso)
 
 
 def _vaciar_servidor(s: Sitio, hecho: list[str], avisos: list[str]) -> bool:
@@ -410,7 +351,7 @@ def vaciar(s: Sitio, poner_prefijo: bool = False, *, todo_el_servidor: bool = Fa
     """
     hecho: list[str] = []
     avisos: list[str] = []
-    _purgar_plugins(s, hecho, avisos)
+    compartido = _purgar_plugins(s, hecho, avisos)
 
     try:
         divi = _parse_claves(s.remoto.run(_DIVI_SCRIPT).stdout).get("divi")
@@ -442,7 +383,10 @@ def vaciar(s: Sitio, poner_prefijo: bool = False, *, todo_el_servidor: bool = Fa
     if objetos == "vaciada":
         hecho.append("Redis")
     elif objetos == "prefijo_nuevo":
-        hecho.append("Redis (prefijo nuevo en wp-config.php)")
+        hecho.append(_PREFIJO_NUEVO)
+        if compartido:  # con el prefijo puesto, las purgas ya no tocan otros sitios
+            avisos.remove(_SIN_PURGAR)
+            _purgar_plugins(s, hecho, avisos)
     elif objetos != "sin_persistente":
         avisos.append(_SIN_VACIAR.get(objetos, _SIN_VACIAR["fallo"]))
 
@@ -452,7 +396,10 @@ def vaciar(s: Sitio, poner_prefijo: bool = False, *, todo_el_servidor: bool = Fa
         # Redis se ha vaciado entero: la caché de objetos ya no queda pendiente.
         avisos = [a for a in avisos if a != _SIN_VACIAR["sin_prefijo"]]
 
-    paginas = snapshot.tomar(s, [f"{snapshot._casa(s)}/"]).paginas
+    try:
+        paginas = snapshot.tomar(s, [f"{snapshot._casa(s)}/"]).paginas
+    except WieError:
+        paginas = []
     portada = paginas[0].codigo if paginas else ""
     if not portada:
         avisos.append("No he podido pedir la portada: mírala en el navegador.")

@@ -1526,6 +1526,15 @@ _ESCRITURAS = (
 )
 
 
+# Lo que contesta el sitio a las demás capas de `cache.vaciar`.
+_PURGA = "SELECTIVE_FLUSH=1\nwpx eval-file"
+_VACIADO = (
+    (_PURGA, 0, 'WIE_JSON {"hecho": [], "fallos": {}}\n'),
+    ("grep -alE", 0, "WIE\tnginx\tno\nWIE\tpaginas_redis\tno\n"),
+    ("et-cache", 0, "WIE\tdivi\tno\n"),
+)
+
+
 def _manifiesto(*elementos, estado="hecha", comando="update"):
     return {"version": 1, "comando": comando, "sitio": "ejemplo.com", "fecha": _FECHA,
             "raiz": _RAIZ, "estado": estado, "elementos": list(elementos)}
@@ -1559,6 +1568,7 @@ def _web(monkeypatch, *manifiestos, reglas=(), permisos=_PERMISOS, antes=None, d
         *reglas,
         *_reglas_de_abrir(permisos=permisos),
         ('m="$d/manifiesto.json"', 0, salida),
+        *_VACIADO,
         *_reglas(("WIE\\tobjetos", 0, "WIE\tobjetos\tvaciada\n")),
     ])
     de_cero = []
@@ -1749,14 +1759,43 @@ def test_undo_sin_tablas_vacia_sin_poner_prefijo(monkeypatch):
 
 @pytest.mark.parametrize("estado, frase", [
     ("ajena", "desde ese plugin"),
-    ("sin_prefijo", "wie cache redis-enable"),
-    ("fallo", "No pude vaciar"),
+    ("sin_prefijo", "Redis no tiene prefijo"),
+    ("fallo", "No he podido vaciar la caché de objetos"),
 ])
 def test_undo_si_la_cache_de_objetos_no_se_vacia_se_dice(monkeypatch, estado, frase):
     _web(monkeypatch, _manifiesto(_PLUGIN),
          reglas=[("WIE\\tobjetos", 0, f"WIE\tobjetos\t{estado}\n")])
     r = _undo(entrada="1\ns\n")
     assert r.exit_code == 2 and frase in r.output
+
+
+def test_undo_vacia_todas_las_capas_solo_de_este_sitio(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), reglas=[
+        ("grep -alE", 0, "WIE\tnginx\t4\nWIE\tpaginas_redis\tno\n"),
+    ])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    hechas = _tras_listar(remoto)
+    for parte in ("transient delete --all", "et-cache", "grep -alE"):
+        assert any(parte in x for x in hechas), parte
+    assert any(b"$probar" in (entrada or b"") for _, entrada in remoto.llamadas)
+    assert not any("wo clean" in x or "flushall" in x for x in hechas)
+    assert "nginx: 4 páginas" in r.output
+
+
+def test_undo_con_tablas_purga_los_plugins_despues_de_poner_el_prefijo(monkeypatch):
+    """Sin prefijo no se purgan; una vez puesto, ya no tocan otros sitios."""
+    purgas = iter([
+        'WIE_JSON {"redis_compartido": true}\n',
+        'WIE_JSON {"hecho": ["wp-rocket"], "fallos": {}}\n',
+    ])
+    _web(monkeypatch, _manifiesto(_TABLAS), reglas=[
+        ("WIE\\tobjetos", 0, "WIE\tobjetos\tprefijo_nuevo\n"),
+        (_PURGA, 0, lambda: next(purgas)),
+    ])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    assert "WP Rocket" in r.output and "No he vaciado las cachés de plugins" not in r.output
 
 
 def test_undo_lo_que_empeora_se_dice_y_sale_con_2(monkeypatch):
@@ -1868,7 +1907,7 @@ def test_undo_a_medias_sale_con_1_y_dice_donde_esta_todo(monkeypatch, fallo):
         assert "puede seguir en el servidor" in r.output and "espera" in r.output
 
 
-@pytest.mark.parametrize("estado, dicho", [("vaciada", ""), ("fallo", "No pude vaciar")])
+@pytest.mark.parametrize("estado, dicho", [("vaciada", ""), ("fallo", "No he podido vaciar")])
 def test_undo_a_medias_con_las_tablas_ya_importadas_vacia_la_cache(monkeypatch, estado, dicho):
     remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS), reglas=[
         ("-xpzf", 1, ""), ("WIE\\tobjetos", 0, f"WIE\tobjetos\t{estado}\n"),
@@ -1978,7 +2017,9 @@ def test_undo_sin_foto_de_antes_mira_igualmente_como_responde(monkeypatch, antes
     assert r.output.index("Restaurada") < r.output.index("Miro cómo responde") < r.output.index(dicho)
     scripts = _tras_listar(remoto)
     assert _indice(scripts, "-xpzf") < _indice(scripts, "FOTO ahora")
-    assert not any("FOTO despues" in x for x in scripts)
+    # Solo la petición que calienta la portada al vaciar: no hay con qué comparar.
+    assert len([x for x in scripts if "FOTO despues" in x]) == 1
+    assert _indice(scripts, "FOTO despues") < _indice(scripts, "FOTO ahora")
 
 
 @pytest.mark.parametrize("ahora, dicho", [

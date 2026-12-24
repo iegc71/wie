@@ -1,5 +1,7 @@
 import json
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -364,3 +366,321 @@ def test_el_programa_del_servidor_no_usa_dependencias_ni_sintaxis_nueva():
     modulos = {a.name.split(".")[0] for n in ast.walk(arbol) if isinstance(n, ast.Import) for a in n.names}
     modulos |= {n.module.split(".")[0] for n in ast.walk(arbol) if isinstance(n, ast.ImportFrom)}
     assert modulos <= set(sys.stdlib_module_names)
+
+
+# --- Cachés al restaurar: solo las del sitio restaurado ----------------------
+
+
+_PROPIAS = {"propia": "httpsGETa.com/", "www": "httpHEADwww.a.com/hola/?x=1"}
+_AJENAS = {
+    "mx": "httpsGETa.com.mx/",
+    "otro": "httpsGETotro-a.com/",
+    "sub": "httpsGETblog.a.com/",
+    "comodin": "httpsGETaxcom/",
+    "en_la_uri": "httpsGETb.com/?u=httpsGETa.com/",
+}
+
+
+class _Servidor:
+    """WP-CLI y redis-cli de mentira para `vaciar_caches`."""
+
+    def __init__(self, tmp_path, monkeypatch, *, prefijo="si", dropin="Redis Object Cache",
+                 contenido="wp-content", carga=True):
+        self.raiz = tmp_path / "htdocs"
+        self.wp_content = self.raiz / contenido
+        (self.wp_content).mkdir(parents=True)
+        (self.raiz / "wp-content").mkdir(exist_ok=True)
+        if dropin:
+            (self.wp_content / "object-cache.php").write_text(f"<?php\n// {dropin}\n")
+        self.zona = tmp_path / "nginx-cache"
+        self.vhosts = tmp_path / "sites-available"
+        self.vhosts.mkdir()
+        self.prefijo, self.carga = prefijo, carga
+        self.config = tmp_path / "wp-config.php"  # fuera de htdocs, como en WordOps
+        self.config.write_text("<?php // original\n")
+        self.config_falla = False
+        self.ordenes, self.redis, self.borradas = [], [], []
+        self.claves = []
+        monkeypatch.setattr(srv, "NGINX_CACHE", self.zona)
+        monkeypatch.setattr(srv, "NGINX_SITIOS", self.vhosts)
+        monkeypatch.setattr(srv, "wp", self.wp)
+        monkeypatch.setattr(srv, "ejecutar", self.ejecutar)
+
+    def wp(self, sitio, *args, selectivo=False, **kw):
+        salida = ""
+        if args[0] == "eval":
+            if not self.carga:
+                return subprocess.CompletedProcess([], 255, "", "Fatal error")
+            puesto = self.prefijo == "no" and "WP_REDIS_PREFIX" in self.config.read_text()
+            salida = (f"\nWIE_C={self.wp_content}\n" if "WP_CONTENT_DIR" in args[1]
+                      else f"WIE_P={'si' if puesto else self.prefijo}\n")
+        else:
+            self.ordenes.append((" ".join(args), selectivo))
+            if args[:3] == ("config", "set", "WP_REDIS_PREFIX"):
+                if self.config_falla:  # se queda a medias de escribir
+                    self.config.write_text("<?php // a med")
+                    return subprocess.CompletedProcess([], 1, "", "disco lleno")
+                self.config.write_text(self.config.read_text() + f"define('{args[2]}', '{args[3]}');\n")
+        return subprocess.CompletedProcess([], 0, salida, "")
+
+    def ejecutar(self, cmd, **kw):
+        assert cmd[0] == "redis-cli", cmd
+        self.redis.append(cmd[1])
+        salida = b""
+        if cmd[1] == "ping":
+            salida = b"PONG\n"
+        elif cmd[1] == "--scan":
+            salida = "".join(f"{c}\n" for c in self.claves).encode()
+        elif cmd[1] == "unlink":
+            self.borradas.append(cmd[2].decode())
+            salida = b"1\n"
+        return subprocess.CompletedProcess(cmd, 0, salida, b"")
+
+    def pagina(self, nombre, clave, cuerpo="<html></html>"):
+        fichero = self.zona / "a" / "bc" / nombre
+        fichero.parent.mkdir(parents=True, exist_ok=True)
+        # nginx antepone una cabecera binaria a la línea de la clave.
+        fichero.write_bytes(
+            b"\x05\x00\x00\xff\n" + f"KEY: {clave}\nHTTP/1.1 200 OK\n\n{cuerpo}\n".encode()
+        )
+
+    def vaciar(self, dominio="a.com"):
+        srv.vaciar_caches({"raiz": str(self.raiz), "config": str(self.config)}, dominio)
+
+    def vaciados(self):
+        return [o for o, _ in self.ordenes if o.startswith(("cache flush", "config set"))]
+
+
+def test_de_nginx_solo_se_borran_las_paginas_del_sitio(tmp_path, monkeypatch):
+    s = _Servidor(tmp_path, monkeypatch)
+    for nombre, clave in (_PROPIAS | _AJENAS).items():
+        s.pagina(nombre, clave)
+    # El contenido de otro sitio puede imitar la línea de la clave.
+    s.pagina("imitada", "httpsGETb.com/", cuerpo="KEY: httpsGETa.com/")
+    s.vaciar()
+    assert {f.name for f in s.zona.rglob("*") if f.is_file()} == set(_AJENAS) | {"imitada"}
+    assert s.redis == []
+
+
+def test_de_redis_solo_se_borran_las_claves_del_sitio(tmp_path, monkeypatch):
+    s = _Servidor(tmp_path, monkeypatch)
+    (s.vhosts / "a.com").write_text("server {\n    include common/redis-php83.conf;\n}\n")
+    s.claves = [f"nginx-cache:{c}" for c in (_PROPIAS | _AJENAS).values()]
+    s.vaciar()
+    assert s.borradas == [f"nginx-cache:{c}" for c in _PROPIAS.values()]
+    assert "flushall" not in s.redis and "flushdb" not in s.redis
+
+
+@pytest.mark.parametrize("vhost", [None, "server {\n    include common/php83.conf;\n}\n"])
+def test_sin_redis_php_en_el_vhost_no_se_llama_a_redis(tmp_path, monkeypatch, vhost):
+    s = _Servidor(tmp_path, monkeypatch)
+    if vhost:
+        (s.vhosts / "a.com").write_text(vhost)
+    s.claves = ["nginx-cache:httpsGETa.com/"]
+    s.vaciar()
+    assert s.redis == []
+
+
+@pytest.mark.parametrize("nombre", ["public_html", "a.com-2"])
+def test_un_nombre_que_no_es_un_dominio_no_borra_paginas(tmp_path, monkeypatch, capsys, nombre):
+    s = _Servidor(tmp_path, monkeypatch)
+    s.pagina("p", f"httpsGET{nombre}/")
+    s.vaciar(nombre)
+    assert list(s.zona.rglob("p")) and s.redis == []
+    assert "no es un dominio" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("opciones, hace", [
+    ({"dropin": None}, ["cache flush"]),
+    ({"dropin": None, "contenido": "app"}, ["cache flush"]),
+    ({"dropin": None, "carga": False}, []),
+    ({"dropin": "LiteSpeed"}, []),
+    ({"dropin": "LiteSpeed", "contenido": "app"}, []),
+    ({"prefijo": "si"}, ["cache flush"]),
+    ({"prefijo": "no"}, ["config set WP_REDIS_PREFIX a.com: --type=constant"]),
+    ({"prefijo": "total"}, []),
+    ({"carga": False}, []),
+])
+def test_la_cache_de_objetos_solo_se_vacia_si_es_seguro(tmp_path, monkeypatch, opciones, hace):
+    s = _Servidor(tmp_path, monkeypatch, **opciones)
+    s.vaciar()
+    assert s.vaciados() == hace
+    assert all(selectivo for o, selectivo in s.ordenes if o.startswith("cache flush"))
+    assert ("transient delete --all", False) in s.ordenes
+
+
+@pytest.mark.parametrize("opciones, motivo", [
+    ({"dropin": "LiteSpeed"}, "otro plugin"),
+    ({"dropin": None, "carga": False}, "wp-content"),
+    ({"prefijo": "total"}, "caché de objetos"),
+])
+def test_si_no_se_vacia_se_dice_por_que(tmp_path, monkeypatch, capsys, opciones, motivo):
+    _Servidor(tmp_path, monkeypatch, **opciones).vaciar()
+    assert motivo in capsys.readouterr().err
+
+
+def test_sin_redis_cli_no_se_corta_la_restauracion(tmp_path, monkeypatch, capsys):
+    s = _Servidor(tmp_path, monkeypatch)
+    (s.vhosts / "a.com").write_text("include common/redis-php83.conf;\n")
+
+    def no_esta(cmd, **kw):
+        raise srv.Fallo("no se encontró el programa 'redis-cli' en el servidor.")
+
+    monkeypatch.setattr(srv, "ejecutar", no_esta)
+    s.vaciar()
+    assert "Redis" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
+@pytest.mark.parametrize("euid, dueno, delante", [
+    (0, "www-data", ["sudo", "-n", "-u", "www-data", "-H", "env", "WP_REDIS_SELECTIVE_FLUSH=1", "wp"]),
+    (0, "root", ["env", "WP_REDIS_SELECTIVE_FLUSH=1", "wp"]),
+    (1000, "www-data", ["env", "WP_REDIS_SELECTIVE_FLUSH=1", "wp"]),
+])
+def test_el_vaciado_selectivo_se_pone_despues_de_sudo(monkeypatch, euid, dueno, delante):
+    ordenes = []
+    monkeypatch.setenv("WIE_WP", "wp")
+    monkeypatch.setattr(srv.os, "geteuid", lambda: euid)
+    monkeypatch.setattr(srv, "dueno_de", lambda ruta: dueno)
+    monkeypatch.setattr(srv, "ejecutar", lambda cmd, **kw: ordenes.append(cmd))
+    srv.wp({"raiz": "/r"}, "cache", "flush", selectivo=True)
+    srv.wp({"raiz": "/r"}, "cache", "flush")
+    assert ordenes[0][: len(delante)] == delante
+    assert "env" not in ordenes[1]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("php") is None, reason="necesita sh y php"
+)
+@pytest.mark.parametrize("prefijo, hace", [
+    ("  ", "config set WP_REDIS_PREFIX a.com: --type=constant"),  # el plugin lo recorta
+    ("a.com:", "cache flush"),
+])
+def test_el_php_del_programa_recorta_el_prefijo(tmp_path, monkeypatch, prefijo, hace):
+    """El PHP se ejecuta de verdad; el drop-in está fuera de wp-content."""
+    carpeta = tmp_path / "app"
+    carpeta.mkdir()
+    (carpeta / "object-cache.php").write_text("<?php\n// Redis Object Cache\n")
+    wordpress = tmp_path / "wordpress.php"
+    wordpress.write_text(
+        f"<?php\ndefine('WP_CONTENT_DIR', '{carpeta}');\n"
+        f'define("WP_REDIS_PREFIX", "{prefijo}");\n'
+        "if (getenv('WP_REDIS_SELECTIVE_FLUSH')) { define('WP_REDIS_SELECTIVE_FLUSH', true); }\n"
+    )
+    registro = tmp_path / "ordenes"
+    wp = tmp_path / "wp"
+    wp.write_text(
+        "#!/bin/sh\nshift 3\n"
+        f'if [ "$1" = eval ]; then exec {shlex.quote(shutil.which("php") or "php")} '
+        f"-r \"require '{wordpress}';$2\"; fi\n"
+        f'echo "$*" >> {shlex.quote(str(registro))}\n'
+    )
+    wp.chmod(0o755)
+    monkeypatch.setenv("WIE_WP", str(wp))
+    monkeypatch.setattr(srv, "NGINX_CACHE", tmp_path / "no")
+    monkeypatch.setattr(srv, "NGINX_SITIOS", tmp_path / "no")
+    config = tmp_path / "wp-config.php"
+    config.write_text("<?php\n")
+    srv.vaciar_caches({"raiz": str(tmp_path), "config": str(config)}, "a.com")
+    assert registro.read_text().splitlines() == [hace, "transient delete --all"]
+
+
+def test_recuperar_vacia_las_caches_con_el_nombre_del_sitio(tmp_path, monkeypatch):
+    raiz = tmp_path / "a.com" / "htdocs"
+    carpeta = raiz.parent / srv.TRABAJO
+    carpeta.mkdir(parents=True)
+    raiz.mkdir()
+    (carpeta / "en-curso.json").write_text(json.dumps({"raiz": str(raiz)}))
+    pedidos = []
+    monkeypatch.setattr(
+        srv, "vaciar_caches", lambda sitio, dominio, **kw: pedidos.append((dominio, kw))
+    )
+    srv.recuperar({"sitios": {"a.com": {"raiz": str(raiz)}}}, "a.com")
+    # Al volver atrás no se escribe en wp-config.php.
+    assert pedidos == [("a.com", {"poner_prefijo": False})]
+
+
+def test_el_programa_del_servidor_cambia_de_version():
+    assert srv.VERSION == "2"
+
+
+def test_si_config_set_falla_wp_config_queda_como_estaba(tmp_path, monkeypatch, capsys):
+    s = _Servidor(tmp_path, monkeypatch, prefijo="no")
+    s.config_falla = True
+    s.vaciar()
+    assert s.config.read_text() == "<?php // original\n"
+    assert "no se pudo añadir el prefijo" in capsys.readouterr().err
+
+
+def _restauracion(tmp_path, monkeypatch) -> tuple["_Servidor", dict]:
+    """Una salva preparada de a.com, sin prefijo de Redis, lista para `aplicar`."""
+    s = _Servidor(tmp_path, monkeypatch, prefijo="no")
+    carpeta = s.raiz.parent / srv.TRABAJO
+    (carpeta / "htdocs" / "wp-content").mkdir(parents=True)
+    (carpeta / "htdocs" / "wp-content" / "object-cache.php").write_text("Redis Object Cache")
+    (carpeta / "preparada.json").write_text(
+        json.dumps({"id": "abc123", "manifiesto": {"prefijo": "wp_"}})
+    )
+    salva_elegida = {"id": "abc123", "corto": "abc123", "fecha": _dia(0)}
+    for nombre, falso in {
+        "buscar_salva": lambda *a: salva_elegida,
+        "salvar": lambda *a, **k: {"id": "f" * 40},
+        "nombre_bd": lambda sitio: "bd",
+        "config_get": lambda sitio, clave: "wp_",
+        "volcar": lambda base, ruta: ruta.write_text("-- volcado"),
+        "vaciar_bd": lambda base: None,
+        "importar_bd": lambda base, ruta: None,
+        "carga_wordpress": lambda sitio: "",
+        "probar_web": lambda dominio: None,
+    }.items():
+        monkeypatch.setattr(srv, nombre, falso)
+    config = {"destino": str(tmp_path / "salvas"),
+              "sitios": {"a.com": {"raiz": str(s.raiz), "config": str(s.config)}}}
+    return s, config
+
+
+_CON_CHOWN = pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
+
+
+@_CON_CHOWN
+def test_restaurar_que_falla_tras_poner_el_prefijo_deja_wp_config_como_estaba(
+    tmp_path, monkeypatch, capsys
+):
+    s, config = _restauracion(tmp_path, monkeypatch)
+    monkeypatch.setenv("WIE_FALLAR_EN", "comprobar")  # justo después de vaciar las cachés
+    with pytest.raises(srv.Fallo, match="ha vuelto a como estaba"):
+        srv.aplicar(config, "a.com", "abc123")
+    assert s.vaciados() == ["config set WP_REDIS_PREFIX a.com: --type=constant"]  # solo al restaurar
+    assert s.config.read_text() == "<?php // original\n"
+    assert "Redis no tiene prefijo" in capsys.readouterr().err  # al volver atrás se dice
+
+
+@_CON_CHOWN
+def test_restaurar_bien_deja_el_prefijo_puesto(tmp_path, monkeypatch):
+    s, config = _restauracion(tmp_path, monkeypatch)
+    srv.aplicar(config, "a.com", "abc123")
+    assert "define('WP_REDIS_PREFIX', 'a.com:');" in s.config.read_text()
+
+
+def test_restaurar_avisa_del_prefijo_de_redis_antes_de_preguntar(vps_falso, monkeypatch):
+    ordenes = []
+    salvas = [{"id": "abc123", "fecha": "2026-12-23T03:00", "tipo": "diaria", "bytes": 1, "caduca": ""}]
+    respuestas = {
+        "lista": {"sitios": [{"sitio": "a.com", "ocupa": 1, "a_medias": False, "salvas": salvas}]},
+        "preparar": {"fecha": "2026-12-23T03:00", "wordpress": "6.8", "wordpress_actual": "6.8",
+                     "tablas": 12, "ficheros": 3, "prefijo": "wp_"},
+        "descartar": {},
+    }
+
+    def programa(self, orden, *args, **kw):
+        ordenes.append(orden)
+        return respuestas[orden]
+
+    monkeypatch.setattr(salva._Vps, "programa", programa)
+    monkeypatch.setattr(salva._Vps, "exigir_instalado", lambda self: None)
+    r = runner.invoke(app, ["backup", "restore", "u@vps"], input="1\nn\n")
+    assert r.exit_code == 2, r.output
+    aviso = ("Si el sitio usa Redis Object Cache sin prefijo propio, se añadirá "
+             "WP_REDIS_PREFIX «a.com:» a wp-config.php.")
+    assert r.output.index(aviso) < r.output.index("[s/n]")
+    assert ordenes == ["lista", "preparar", "descartar"]

@@ -55,7 +55,6 @@ from wie.importar import (
     _humano,
     _parse_claves,
     _si,
-    _vaciar_objetos,
 )
 from wie.importar import _ImportarError as WieError  # una sola clase de error
 
@@ -1114,11 +1113,7 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
 
 _CAMPOS_JSON = ("tipo", "ruta", "tablas", "opcion", "antes", "existia", "root")
 
-_CACHE_DE_OBJETOS = {
-    "sin_prefijo": "Redis no tiene prefijo, así que no lo he vaciado: `wie cache redis-enable`.",
-    "ajena": "La caché de objetos es de otro plugin y no la he vaciado: vacíala desde ese plugin.",
-    "fallo": "No pude vaciar la caché de objetos.",
-}
+_CACHE_SIN_VACIAR = "No pude vaciar la caché de objetos."
 
 
 def _session():
@@ -1316,17 +1311,21 @@ def _comprobar_web(s: Sitio, antes: snapshot.Foto | None) -> bool:
 
 
 def _vaciar_cache(s: Sitio, *, tablas: bool) -> bool:
-    """Vacía la caché de objetos y dice cómo ha ido. True si ha quedado sin vaciar."""
-    try:
-        objetos = _vaciar_objetos(s.remoto, s.dominio, poner_prefijo=tablas)
-    except WieError:
-        objetos = "fallo"
-    if objetos == "prefijo_nuevo":
+    """Vacía las cachés de este sitio y dice cómo ha ido. True si hay algo que atender.
+
+    Con `tablas`, importadas por debajo de WordPress, se pone el prefijo de Redis si falta.
+    """
+    from wie import cache  # al usarlo: `cli` carga `cache` y `undo`, y se importan entre sí
+
+    resultado = cache.vaciar(s, poner_prefijo=tablas)
+    hecho, avisos = resultado["hecho"], resultado["avisos"]
+    if hecho:
+        _exito_echo(f"Cachés vaciadas: {', '.join(hecho)}")
+    if cache._PREFIJO_NUEVO in hecho:
         _texto_echo(f"Redis: añadido el prefijo {s.dominio}:")
-    elif objetos not in ("vaciada", "sin_persistente"):
-        _aviso_echo(_CACHE_DE_OBJETOS.get(objetos, _CACHE_DE_OBJETOS["fallo"]))
-        return True
-    return False
+    for aviso in avisos:
+        _aviso_echo(aviso)
+    return bool(avisos)
 
 
 def _restaurar_copia(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
@@ -1356,7 +1355,7 @@ def _restaurar_copia(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
             try:
                 _vaciar_cache(s, tablas=True)
             except KeyboardInterrupt:
-                _aviso_echo(_CACHE_DE_OBJETOS["fallo"])
+                _aviso_echo(_CACHE_SIN_VACIAR)
         raise
     apartado = finding.limpio(copia.apartado)
     _exito_echo(f"Restaurada. Lo que había quedó apartado en {apartado}.")

@@ -41,7 +41,7 @@ try:  # El programa corre en Linux; en Windows solo se importa para las pruebas.
 except ImportError:  # pragma: no cover
     fcntl = pwd = None
 
-VERSION = "1"
+VERSION = "2"
 RESTIC_VERSION = "0.20.0"
 RESTIC_SHA256 = {
     "aarch64": ("arm64", "1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef"),
@@ -60,6 +60,8 @@ SYSTEMD = Path(os.environ.get("WIE_SYSTEMD", "/etc/systemd/system"))
 RESTIC = os.environ.get("WIE_RESTIC", "/usr/local/lib/wie/restic")
 DESTINO_PREDETERMINADO = os.environ.get("WIE_DESTINO", "/var/www/wie-salvas")
 PROGRAMA = "/usr/local/sbin/wie-salva"
+NGINX_CACHE = Path(os.environ.get("WIE_NGINX_CACHE", "/var/run/nginx-cache"))
+NGINX_SITIOS = Path(os.environ.get("WIE_NGINX_SITIOS", "/etc/nginx/sites-available"))
 
 CONFIG = ETC / "salvas.json"
 CLAVE = ETC / "salvas.key"
@@ -77,6 +79,9 @@ CONSERVAR_AL_RESTAURAR = ("wp-content/updraft", "wp-content/debug.log")
 TRABAJO = ".wie-restaurar"
 NOMBRE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 HORA_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+DOMINIO_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
 FALLOS_WEB = (
     b"Error establishing a database connection",
     b"There has been a critical error",
@@ -454,10 +459,15 @@ def dueno_de(ruta: str) -> str:
     return pwd.getpwuid(os.stat(ruta).st_uid).pw_name
 
 
-def wp(sitio: dict, *args: str, **kw) -> subprocess.CompletedProcess:
-    """WP-CLI como el dueño del sitio."""
+def wp(sitio: dict, *args: str, selectivo: bool = False, **kw) -> subprocess.CompletedProcess:
+    """WP-CLI como el dueño del sitio.
+
+    Con `selectivo`, Redis Object Cache solo borra las claves de su prefijo.
+    """
     wpbin = os.environ.get("WIE_WP") or shutil.which("wp") or "/usr/local/bin/wp"
     cmd = [*shlex.split(wpbin), f"--path={sitio['raiz']}", "--skip-plugins", "--skip-themes", *args]
+    if selectivo:  # dentro de sudo, que limpia el entorno
+        cmd = ["env", "WP_REDIS_SELECTIVE_FLUSH=1", *cmd]
     if os.geteuid() == 0:
         dueno = dueno_de(sitio["raiz"])
         cmd = ["sudo", "-n", "-u", dueno, "-H", *cmd] if dueno != "root" else [*cmd, "--allow-root"]
@@ -1175,12 +1185,142 @@ def quitar_mantenimiento(raiz: str) -> None:
     Path(raiz, ".maintenance").unlink(missing_ok=True)
 
 
-def vaciar_caches(sitio: dict) -> None:
-    wp(sitio, "cache", "flush")
+# El mismo PHP que usa `_vaciar_objetos` en wie/importar.py. Del prefijo solo se dice si
+# lo hay: puede salir de una clave de wp-config.php.
+_PHP_CONTENIDO = r'echo "\nWIE_C=", WP_CONTENT_DIR, "\n";'
+_PHP_PREFIJO = (
+    '$p = defined("WP_REDIS_PREFIX") && trim((string) WP_REDIS_PREFIX) !== ""; '
+    '$s = defined("WP_REDIS_SELECTIVE_FLUSH") && WP_REDIS_SELECTIVE_FLUSH; '
+    r'echo "WIE_P=", $p ? ($s ? "si" : "total") : "no", "\n";'
+)
+
+
+def marca_de(sitio: dict, php: str, nombre: str) -> str:
+    """El valor de la línea «nombre=…» que imprime ese PHP; vacío si no respondió."""
+    r = wp(sitio, "eval", php, selectivo=True, errors="replace")
+    valores = [l[len(nombre) + 1:] for l in r.stdout.split("\n") if l.startswith(nombre + "=")]
+    return valores[-1] if valores else ""
+
+
+def vaciar_objetos(sitio: dict, dominio: str, poner_prefijo: bool) -> None:
+    """Vacía la caché de objetos solo si no arrastra la de otros sitios.
+
+    Con `poner_prefijo`, si Redis no tiene ninguno se añade a wp-config.php.
+    Sin el texto de los errores de WordPress: puede llevar el prefijo de Redis.
+    """
+    contenido = marca_de(sitio, _PHP_CONTENIDO, "WIE_C")
+    dropin = Path(contenido or Path(sitio["raiz"]) / "wp-content") / "object-cache.php"
+    if not dropin.is_file():
+        if not contenido:
+            log("No vacío la caché de objetos: WordPress no dice dónde está wp-content.")
+            return
+    elif b"Redis Object Cache" not in dropin.read_bytes():
+        log("No vacío la caché de objetos: object-cache.php es de otro plugin.")
+        return
+    else:
+        prefijo = marca_de(sitio, _PHP_PREFIJO, "WIE_P")
+        if prefijo == "no" and not poner_prefijo:
+            log("No vacío la caché de objetos: Redis no tiene prefijo y vaciarla arrastraría la "
+                "de otros sitios.")
+            return
+        if prefijo == "no":
+            config = Path(sitio["config"])
+            antes = config.read_bytes()
+            r = wp(
+                sitio, "config", "set", "WP_REDIS_PREFIX", f"{dominio}:", "--type=constant",
+                selectivo=True, errors="replace",
+            )
+            if r.returncode == 0:
+                log(f"Redis: añadido el prefijo {dominio}:")
+                return
+            if config.read_bytes() != antes:  # se quedó a medias de escribir
+                config.write_bytes(antes)
+            log("No pude vaciar la caché de objetos: no se pudo añadir el prefijo de Redis.")
+            return
+        if prefijo != "si":
+            log("No vacío la caché de objetos: no puedo asegurar que solo sea la de este sitio "
+                "(falta WP_REDIS_SELECTIVE_FLUSH o WordPress no responde).")
+            return
+    if wp(sitio, "cache", "flush", selectivo=True, errors="replace").returncode != 0:
+        log("No pude vaciar la caché de objetos.")
+
+
+def vaciar_paginas_nginx(clave: bytes) -> None:
+    """De cada fichero manda su primera línea KEY:, no lo que diga el cuerpo de la página."""
+    if not NGINX_CACHE.is_dir():
+        return
+    patron = re.compile(rb"KEY: " + clave)
+    fallos: list[OSError] = []
+    for carpeta, _, ficheros in os.walk(NGINX_CACHE, onerror=fallos.append):
+        for nombre in ficheros:
+            ruta = os.path.join(carpeta, nombre)
+            try:
+                if not stat.S_ISREG(os.lstat(ruta).st_mode):
+                    continue
+                with open(ruta, "rb") as fichero:
+                    linea = re.search(rb"^KEY: .*", fichero.read(2000), re.MULTILINE)
+                if linea and patron.match(linea.group()):
+                    os.unlink(ruta)
+            except FileNotFoundError:  # la ha quitado nginx
+                continue
+            except OSError as exc:
+                fallos.append(exc)
+    if fallos:
+        log("No pude vaciar todas las páginas guardadas en nginx.")
+
+
+def vaciar_paginas_redis(host: str, clave: bytes) -> None:
+    """Las páginas de los sitios `--wpredis`, que están en Redis."""
+    try:
+        if b"include common/redis-php" not in (NGINX_SITIOS / host).read_bytes():
+            return
+    except FileNotFoundError:
+        return
+
+    def redis(*args) -> bytes:
+        r = ejecutar(["redis-cli", *args], capture_output=True)
+        if r.returncode != 0:
+            raise Fallo("redis-cli ha fallado.")
+        return r.stdout
+
+    if redis("ping").strip() != b"PONG":
+        raise Fallo("Redis no responde.")
+    patron = re.compile(rb"nginx-cache:" + clave)
+    for k in redis("--scan", "--pattern", f"nginx-cache:http*{host}/*").split(b"\n"):
+        if patron.match(k):
+            redis("unlink", k)
+
+
+def vaciar_paginas(dominio: str) -> None:
+    """Las páginas guardadas de ese dominio, con o sin www, y de ningún otro."""
+    host = dominio.lower()
+    if not DOMINIO_RE.match(host):
+        log(f"No vacío las páginas guardadas: '{dominio}' no es un dominio.")
+        return
+    # La clave es <esquema><método><host><uri>; la «/» final deja fuera a ejemplo.com.mx.
+    clave = rf"https?(GET|HEAD)(www\.)?{re.escape(host)}/".encode()
+    try:
+        vaciar_paginas_nginx(clave)
+    except OSError:
+        log("No pude vaciar las páginas guardadas en nginx.")
+    try:
+        vaciar_paginas_redis(host, clave)
+    except (Fallo, OSError):
+        log("No pude vaciar las páginas guardadas en Redis.")
+
+
+def vaciar_caches(sitio: dict, dominio: str, *, poner_prefijo: bool = True) -> None:
+    """Vacía las cachés de ese sitio, y de ningún otro: Redis y nginx son de todos.
+
+    Una capa que falla se apunta y no corta la restauración.
+    """
+    try:
+        vaciar_objetos(sitio, dominio, poner_prefijo)
+    except (Fallo, OSError):
+        log("No pude vaciar la caché de objetos.")
     wp(sitio, "transient", "delete", "--all")
     shutil.rmtree(Path(sitio["raiz"]) / "wp-content" / "et-cache", ignore_errors=True)
-    if shutil.which("wo") and os.geteuid() == 0:
-        ejecutar(["wo", "clean", "--all"], capture_output=True)
+    vaciar_paginas(dominio)
 
 
 def marcar(carpeta: Path, datos: dict) -> None:
@@ -1203,7 +1343,7 @@ def mover_conservados(origen: Path, destino: Path) -> None:
             os.rename(actual, nuevo)
 
 
-def volver_atras(sitio: dict, carpeta: Path) -> None:
+def volver_atras(sitio: dict, carpeta: Path, nombre: str) -> None:
     """Deja el sitio como antes de restaurar, sin depender de restic."""
     marca = json.loads((carpeta / "en-curso.json").read_text())
     raiz = Path(os.path.realpath(sitio["raiz"])) if os.path.exists(sitio["raiz"]) else Path(marca["raiz"])
@@ -1222,7 +1362,8 @@ def volver_atras(sitio: dict, carpeta: Path) -> None:
         shutil.copy2(carpeta / "wp-config.anterior", sitio["config"])
         os.chown(sitio["config"], marca["config_uid"], marca["config_gid"])
     quitar_mantenimiento(str(raiz))
-    vaciar_caches(sitio)
+    # Sin poner prefijo: wp-config.php tiene que quedar como estaba.
+    vaciar_caches(sitio, nombre, poner_prefijo=False)
 
 
 def aplicar(config: dict, nombre: str, ident: str) -> dict:
@@ -1289,7 +1430,9 @@ def aplicar(config: dict, nombre: str, ident: str) -> dict:
 
         log("Comprobando que el sitio funciona...")
         quitar_mantenimiento(str(raiz))
-        vaciar_caches(sitio)
+        marca["config_tocada"] = True  # las cachés pueden añadir el prefijo de Redis
+        marcar(carpeta, marca)
+        vaciar_caches(sitio, nombre)
         fallo_forzado("comprobar")
         error = carga_wordpress(sitio)
         if error and cargaba:
@@ -1300,7 +1443,7 @@ def aplicar(config: dict, nombre: str, ident: str) -> dict:
     except BaseException as exc:
         log(f"Error: {exc}. Volviendo al estado de antes de restaurar...")
         try:
-            volver_atras(sitio, carpeta)
+            volver_atras(sitio, carpeta, nombre)
         except BaseException as otro:
             raise Fallo(
                 f"falló la restauración ({exc}) y también la vuelta atrás ({otro}). No borres {carpeta}: "
@@ -1327,7 +1470,7 @@ def recuperar(config: dict, nombre: str) -> dict:
         # El intercambio pudo quedarse sin la carpeta del sitio: se busca la marca.
         raise Fallo("no hay ninguna restauración a medias en ese sitio.")
     puntual = json.loads((carpeta / "en-curso.json").read_text()).get("puntual", "")
-    volver_atras(sitio, carpeta)
+    volver_atras(sitio, carpeta, nombre)
     shutil.rmtree(carpeta, ignore_errors=True)
     return {"sitio": nombre, "recuperado": True, "puntual": puntual[:8]}
 
