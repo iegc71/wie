@@ -119,6 +119,41 @@ D="$R/wp-content/et-cache"
 find "$D" -mindepth 1 -delete && printf 'WIE\tdivi\tyes\n'
 """
 
+# Las páginas de $D, con o sin www, y de ningún otro sitio: la zona de nginx y la base de
+# Redis son de todo el servidor. La clave es <esquema><método><host><uri>; la «/» final deja
+# fuera a ejemplo.com.mx. De cada fichero manda su primera línea KEY: el cuerpo de una página
+# de otro sitio puede imitarla. Solo necesita D: va como root, sin la cabecera del sitio.
+_PAGINAS_SCRIPT = r"""
+Z=/var/run/nginx-cache
+E=$(printf %s "$D" | sed 's/\./\\./g')
+P="^KEY: https?(GET|HEAD)(www\.)?$E/"
+if [ -d "$Z" ]; then
+  n=$(find "$Z" -type f -exec grep -alE -m1 "$P" {} + 2>/dev/null \
+    | while IFS= read -r f; do
+        grep -a -m1 '^KEY: ' "$f" | grep -qE "$P" && rm -f -- "$f" && echo x
+      done | wc -l | tr -d ' ')
+  printf 'WIE\tnginx\t%s\n' "$n"
+else
+  printf 'WIE\tnginx\tno\n'
+fi
+if ! grep -q 'include common/redis-php' "/etc/nginx/sites-available/$D" 2>/dev/null; then
+  printf 'WIE\tpaginas_redis\tno\n'
+elif [ "$(redis-cli ping 2>/dev/null)" = PONG ] \
+    && claves=$(redis-cli --scan --pattern "nginx-cache:http*$D/*" 2>/dev/null); then
+  n=$(printf '%s\n' "$claves" | grep -E "^nginx-cache:https?(GET|HEAD)(www\.)?$E/" \
+    | while IFS= read -r k; do [ "$(redis-cli unlink "$k" </dev/null)" = 1 ] && echo x; done \
+    | wc -l | tr -d ' ')
+  printf 'WIE\tpaginas_redis\t%s\n' "$n"
+else
+  printf 'WIE\tpaginas_redis\tfallo\n'
+fi
+"""
+
+# Segundos para recorrer la caché de nginx o para `wo clean`.
+_LIMITE_SERVIDOR = 300
+
+_TODO_EL_SERVIDOR = "vacía Redis y nginx de TODOS los sitios y aplicaciones de este servidor"
+
 _SIN_PURGAR = (
     "No he vaciado las cachés de plugins y maquetadores: algunos vaciarían el Redis de todos "
     "los sitios, porque este no tiene un prefijo propio con vaciado selectivo. Pon "
@@ -293,12 +328,85 @@ def _purgar_plugins(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
             hecho.append(visible)
 
 
-def vaciar(s: Sitio, poner_prefijo: bool = False) -> dict:
-    """Vacía las cachés de WordPress de ese sitio, de dentro afuera, y pide la portada.
+def _a_mano(dominio: str, *, nginx: bool, redis: bool) -> str:
+    """Las órdenes para borrar en el servidor las páginas de ese dominio, y solo esas."""
+    escapado = dominio.replace(".", "\\.")  # ya pasó _DOMINIO_RE: no lleva nada más que escapar
+    clave = rf"https?(GET|HEAD)(www\.)?{escapado}/"
+    ordenes = []
+    if nginx:
+        ordenes.append(
+            "sudo find /var/run/nginx-cache -type f -exec sh -c "
+            f"""'grep -am1 "^KEY: " "$1" | grep -qE "^KEY: {clave}"' _ {{}} \\; -delete"""
+        )
+    if redis:
+        ordenes.append(
+            f"redis-cli --scan --pattern 'nginx-cache:http*{dominio}/*' "
+            f"| grep -E '^nginx-cache:{clave}' | xargs -r -d '\\n' redis-cli unlink"
+        )
+    return "En el servidor:" + "".join(f"\n  {orden}" for orden in ordenes)
+
+
+def _vaciar_paginas(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
+    """Las páginas de nginx y de Redis de este dominio. Sin root, dice cómo borrarlas."""
+    dominio = f"D={shlex.quote(s.dominio)}\n"
+    if not s.root:
+        try:
+            capas = _parse_claves(s.remoto.run(dominio + _CAPAS_SCRIPT).stdout)
+        except WieError:
+            capas = {}
+        nginx, redis = capas.get("nginx") != "no", capas.get("paginas_redis") != "no"
+        if nginx or redis:
+            avisos.append(
+                "No he vaciado las páginas guardadas: wie necesita root. "
+                + _a_mano(s.dominio, nginx=nginx, redis=redis)
+            )
+        return
+    try:
+        r = s.remoto.como_root(dominio + _PAGINAS_SCRIPT, timeout=_LIMITE_SERVIDOR)
+        claves = _parse_claves(r.stdout)
+    except WieError:
+        claves = {}
+    nginx, redis = claves.get("nginx", ""), claves.get("paginas_redis", "")
+    if nginx.isdecimal():
+        hecho.append(f"nginx: {nginx} {'página' if nginx == '1' else 'páginas'}")
+    if redis.isdecimal():
+        hecho.append(f"páginas en Redis: {redis}")
+    falta_nginx = nginx != "no" and not nginx.isdecimal()
+    falta_redis = redis != "no" and not redis.isdecimal()
+    if falta_nginx or falta_redis:
+        avisos.append(
+            "No he podido vaciar las páginas guardadas. "
+            + _a_mano(s.dominio, nginx=falta_nginx, redis=falta_redis)
+        )
+
+
+def _vaciar_servidor(s: Sitio, hecho: list[str], avisos: list[str]) -> bool:
+    """`wo clean --all`: afecta a todos los sitios. Solo si se pide `--whole-server`."""
+    if s.root:
+        try:
+            r = s.remoto.como_root("wo clean --all", timeout=_LIMITE_SERVIDOR)
+            limpio = r.returncode == 0
+        except WieError:
+            limpio = False
+        if limpio:
+            hecho.append("todo el servidor (wo clean --all)")
+            return True
+    motivo = "ha fallado" if s.root else "wie necesita root"
+    avisos.append(
+        f"No he vaciado Redis ni nginx de todo el servidor: {motivo}. "
+        "En el servidor: sudo wo clean --all"
+    )
+    return False
+
+
+def vaciar(s: Sitio, poner_prefijo: bool = False, *, todo_el_servidor: bool = False) -> dict:
+    """Vacía las cachés de ese sitio, de dentro afuera, y pide la portada.
 
     No pregunta. Una capa que falla se apunta en `avisos` y se sigue. Devuelve
     `hecho`, `avisos` y `portada` (su código HTTP; vacío si no se pudo pedir).
     `poner_prefijo` solo si las tablas se han cambiado por debajo de WordPress.
+    Con `todo_el_servidor`, en vez de las páginas de este dominio se vacían
+    Redis y nginx de todos los sitios.
     """
     hecho: list[str] = []
     avisos: list[str] = []
@@ -338,6 +446,12 @@ def vaciar(s: Sitio, poner_prefijo: bool = False) -> dict:
     elif objetos != "sin_persistente":
         avisos.append(_SIN_VACIAR.get(objetos, _SIN_VACIAR["fallo"]))
 
+    if not todo_el_servidor:
+        _vaciar_paginas(s, hecho, avisos)
+    elif _vaciar_servidor(s, hecho, avisos):
+        # Redis se ha vaciado entero: la caché de objetos ya no queda pendiente.
+        avisos = [a for a in avisos if a != _SIN_VACIAR["sin_prefijo"]]
+
     paginas = snapshot.tomar(s, [f"{snapshot._casa(s)}/"]).paginas
     portada = paginas[0].codigo if paginas else ""
     if not portada:
@@ -349,7 +463,9 @@ def vaciar(s: Sitio, poner_prefijo: bool = False) -> dict:
     return {"hecho": hecho, "avisos": avisos, "portada": portada}
 
 
-def _a_vaciar(capas: dict, compartido: bool | None) -> list[str]:
+def _a_vaciar(
+    capas: dict, compartido: bool | None, *, root: bool, todo_el_servidor: bool
+) -> list[str]:
     """Lo que `flush` va a intentar vaciar, para el resumen."""
     plugins = capas["plugins"]
     objetos = capas["objetos"]
@@ -364,10 +480,20 @@ def _a_vaciar(capas: dict, compartido: bool | None) -> list[str]:
     if capas["divi"]:
         lista.append("Divi")
     lista.append("transients")
+    sin_root = "" if root else " (sin root: te daré la orden)"
+    if todo_el_servidor:
+        lista.append(f"Redis y nginx de todo el servidor{sin_root}")
+        return lista
     if objetos["tipo"] == "redis" and not compartido:
         cual = "solo este sitio" if objetos["prefijo"] else "solo si tiene prefijo"
         lista.append(f"Redis ({cual})")
-    return lista
+    paginas = [
+        nombre for nombre, capa in (("nginx", "nginx"), ("páginas en Redis", "paginas_redis"))
+        if capas[capa]
+    ]
+    if paginas and not root:
+        return [*lista, f"páginas guardadas{sin_root}"]
+    return lista + paginas
 
 
 def _para_json(hallazgos: list[finding.Hallazgo]) -> list[dict]:
@@ -428,19 +554,31 @@ def vaciar_command(
     identity: Path = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
     port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
     as_json: bool = typer.Option(False, "--json", help="Salida JSON; no vacía nada."),
+    whole_server: bool = typer.Option(
+        False, "--whole-server",
+        help="Usa `wo clean --all`: " + _TODO_EL_SERVIDOR + ".",
+    ),
 ) -> None:
-    """Vacía las cachés de WordPress de un solo sitio, con confirmación."""
+    """Vacía las cachés de un solo sitio, con confirmación."""
     with _session().abrir_sitio(
         servidor, sitio, identity, port,
         comando="cache flush", as_json=as_json, escribe=not as_json,
     ) as s:
+        if whole_server and not s.wordops:
+            raise WieError(
+                "--whole-server usa `wo clean --all` y este servidor no tiene WordOps: "
+                "repite la orden sin esa opción."
+            )
         capas, hallazgos, compartido = _mirar(s)
         if as_json:
             _session().emitir(
                 "cache flush", sitio=s.dominio, **capas, hallazgos=_para_json(hallazgos)
             )
             raise typer.Exit(code=finding.codigo(hallazgos))
-        _texto_echo(f"Cachés de {finding.limpio(s.dominio)}: {', '.join(_a_vaciar(capas, compartido))}")
+        lista = _a_vaciar(capas, compartido, root=s.root, todo_el_servidor=whole_server)
+        _texto_echo(f"Cachés de {finding.limpio(s.dominio)}: {', '.join(lista)}")
+        if whole_server:
+            _aviso_echo(f"Atención: --whole-server {_TODO_EL_SERVIDOR}.")
         if capas["objetos"]["tipo"] == "otra":
             _aviso_echo("La caché de objetos es de otro plugin: wie no la vacía.")
         if compartido:
@@ -453,7 +591,7 @@ def vaciar_command(
             _aviso_echo("Cancelado. No se ha vaciado nada.")
             raise typer.Exit(code=2)
 
-        resultado = vaciar(s)
+        resultado = vaciar(s, todo_el_servidor=whole_server)
         hecho, avisos, portada = resultado["hecho"], resultado["avisos"], resultado["portada"]
         if hecho:
             _exito_echo("  ".join(f"✓ {nombre}" for nombre in hecho))

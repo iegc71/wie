@@ -1,6 +1,7 @@
 """Cachés de un sitio: nada se conecta a un servidor."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from falsos import respuestas, sitio_falso  # antes que wie.cache
-from test_session import _reglas as _reglas_de_abrir, _simular_ssh
+from test_session import _PERMISOS, _reglas as _reglas_de_abrir, _simular_ssh
 import wie.cache as cache
 from wie.cli import app
 
@@ -254,7 +255,8 @@ _UN_FALLO = (
     'WIE_JSON {"hecho": ["elementor"], "fallos": {"wp-rocket": "%s:alloptions"}}\n' % _SECRETO
 )
 # Todo lo que cambia algo en el sitio.
-_CAMBIOS = ("cache flush", "transient delete", "-delete", "config set")
+_CAMBIOS = ("cache flush", "transient delete", "-delete", "config set", "unlink", "rm ", "wo clean")
+_SIN_PAGINAS = "WIE\tnginx\tno\nWIE\tpaginas_redis\tno\n"
 
 
 def _foto(remoto, codigo):
@@ -266,7 +268,7 @@ def _foto(remoto, codigo):
 def _reglas_de_vaciar(
     remoto, *, purga=(0, _PURGADO), objetos="vaciada", transients=(0, ""),
     divi=(0, "WIE\tdivi\tyes\n"), portada="200", deteccion='WIE_JSON ["wp-rocket","elementor"]\n',
-    consulta='WIE_JSON {"objetos": true, "prefijo": true}\n',
+    consulta='WIE_JSON {"objetos": true, "prefijo": true}\n', paginas=(0, _SIN_PAGINAS),
 ):
     """`remoto` devuelve el remoto ya creado: hay respuestas que dependen de la entrada."""
 
@@ -275,6 +277,7 @@ def _reglas_de_vaciar(
         return purga[1] if b"$probar" in entrada else deteccion
 
     return [
+        ("grep -alE", *paginas),
         ("WIE_P", 0, f"WIE\tobjetos\t{objetos}\n"),
         ("transient delete", *transients),
         ("-delete", *divi),
@@ -291,13 +294,15 @@ def _sitio_para_vaciar(**opciones):
     return s
 
 
-def _flush(monkeypatch, *args, capas=None, **opciones):
+def _flush(monkeypatch, *args, capas=None, abrir=None, **opciones):
     reglas = []
     remoto, cerradas = _simular_ssh(monkeypatch, reglas)
+    de_vaciar = _reglas_de_vaciar(lambda: remoto, **opciones)
     reglas += [
+        de_vaciar[0],  # las páginas: su script también nombra nginx-cache
         ("nginx-cache", 0, _capas(divi="yes") if capas is None else capas),
-        *_reglas_de_vaciar(lambda: remoto, **opciones),
-        *_reglas_de_abrir(),
+        *de_vaciar[1:],
+        *_reglas_de_abrir(**(abrir or {})),
     ]
     r = runner.invoke(app, ["cache", "flush", "u@vps", "ejemplo.com", *args])
     assert cerradas == ["u@vps"], r.output
@@ -782,3 +787,299 @@ def test_un_tipo_ajeno_no_tapa_el_del_disco(monkeypatch, tipo):
     r, _ = _status(monkeypatch, "--json", objetos=(0, consulta))
     assert r.exit_code == 0, r.output
     assert json.loads(r.stdout)["objetos"]["tipo"] == "redis"
+
+
+# --- las páginas de nginx y de Redis de un dominio ---------------------------
+
+_DOS_PAGINAS = "WIE\tnginx\t214\nWIE\tpaginas_redis\tno\n"
+_SIN_ROOT = {"permisos": _PERMISOS.replace("sudo_root\tyes", "sudo_root\tno")}
+
+
+def _script_de_paginas(dominio="ejemplo.com"):
+    """El script que `vaciar` manda como root para ese dominio."""
+    s = _sitio_para_vaciar()
+    s.dominio = dominio
+    cache.vaciar(s)
+    (script,) = [o for o in _ordenes(s.remoto) if "grep -alE" in o]
+    return script
+
+
+def _ejecutar_paginas(tmp_path, script, *, vhost=None, claves=(), ping="PONG", scan=0):
+    """Con `sh`, sobre carpetas temporales y un redis-cli de mentira que apunta lo que le piden."""
+    vhosts = tmp_path / "sites-available"
+    vhosts.mkdir(exist_ok=True)
+    if vhost is not None:
+        (vhosts / "ejemplo.com").write_text(vhost, encoding="utf-8")
+    lista = tmp_path / "claves"
+    lista.write_text("".join(f"{c}\n" for c in claves), encoding="utf-8")
+    registro = tmp_path / "redis.log"
+    binarios = tmp_path / "bin"
+    binarios.mkdir(exist_ok=True)
+    redis = binarios / "redis-cli"
+    redis.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{registro}"\n'
+        'case "$1" in\n'
+        f'  ping) echo "{ping}" ;;\n'
+        f'  --scan) cat "{lista}"; exit {scan} ;;\n'
+        "  unlink) echo 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    redis.chmod(0o755)
+    script = script.replace("/var/run/nginx-cache", str(tmp_path / "nginx-cache"))
+    script = script.replace("/etc/nginx/sites-available", str(vhosts))
+    r = subprocess.run(
+        [shutil.which("sh"), "-c", script],
+        capture_output=True, text=True, check=True,
+        env={**os.environ, "PATH": f"{binarios}{os.pathsep}{os.environ['PATH']}"},
+    )
+    pedido = registro.read_text(encoding="utf-8").splitlines() if registro.exists() else []
+    return dict(l.split("\t")[1:] for l in r.stdout.splitlines()), pedido
+
+
+def _pagina_nginx(zona, nombre, clave, cuerpo="<html></html>"):
+    fichero = zona / "a" / "bc" / nombre
+    fichero.parent.mkdir(parents=True, exist_ok=True)
+    # nginx antepone una cabecera binaria a la línea de la clave.
+    fichero.write_bytes(
+        b"\x05\x00\x00\xff\n" + f"KEY: {clave}\nHTTP/1.1 200 OK\n\n{cuerpo}\n".encode()
+    )
+
+
+_PROPIAS = {"propia": "httpsGETejemplo.com/", "www": "httpHEADwww.ejemplo.com/hola/?a=1"}
+_AJENAS = {
+    "mx": "httpsGETejemplo.com.mx/",
+    "otro": "httpsGETotro-ejemplo.com/",
+    "sub": "httpsGETblog.ejemplo.com/",
+    "comodin": "httpsGETejemploxcom/",
+    "en_la_uri": "httpsGETajeno.com/?u=httpsGETejemplo.com/",
+}
+
+
+def _zona_con_paginas(tmp_path):
+    zona = tmp_path / "nginx-cache"
+    for nombre, clave in (_PROPIAS | _AJENAS).items():
+        _pagina_nginx(zona, nombre, clave)
+    # El contenido de otro sitio puede imitar la línea de la clave.
+    _pagina_nginx(zona, "imitada", "httpsGETajeno.com/", cuerpo="KEY: httpsGETejemplo.com/")
+    return zona
+
+
+def _quedan(zona):
+    return {f.name for f in zona.rglob("*") if f.is_file()}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+def test_de_nginx_solo_se_borran_las_paginas_del_dominio(tmp_path):
+    zona = _zona_con_paginas(tmp_path)
+    claves, pedido = _ejecutar_paginas(tmp_path, _script_de_paginas())
+    assert _quedan(zona) == set(_AJENAS) | {"imitada"}
+    assert claves == {"nginx": "2", "paginas_redis": "no"}
+    assert pedido == []
+
+
+_VHOST_REDIS = "server {\n    include common/redis-php83.conf;\n}\n"
+
+
+def _claves_redis(paginas):
+    return [f"nginx-cache:{clave}" for clave in paginas.values()]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+def test_de_redis_solo_se_borran_las_paginas_del_dominio(tmp_path):
+    # Sin la carpeta de nginx: las páginas en Redis se miran igual.
+    claves, pedido = _ejecutar_paginas(
+        tmp_path, _script_de_paginas(), vhost=_VHOST_REDIS,
+        claves=_claves_redis(_AJENAS | _PROPIAS),
+    )
+    assert claves == {"nginx": "no", "paginas_redis": "2"}
+    borradas = [p.removeprefix("unlink ") for p in pedido if p.startswith("unlink")]
+    assert borradas == _claves_redis(_PROPIAS)
+    assert "--scan --pattern nginx-cache:http*ejemplo.com/*" in pedido
+    assert not [p for p in pedido if p.startswith("flush")]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+@pytest.mark.parametrize("vhost", [None, "server {\n    include common/wpfc-php83.conf;\n}\n"])
+def test_sin_redis_php_en_el_vhost_no_se_llama_a_redis(tmp_path, vhost):
+    claves, pedido = _ejecutar_paginas(
+        tmp_path, _script_de_paginas(), vhost=vhost, claves=_claves_redis(_PROPIAS)
+    )
+    assert claves["paginas_redis"] == "no" and pedido == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+@pytest.mark.parametrize("fallo", [{"ping": "NOAUTH Authentication required."}, {"scan": 1}])
+def test_si_redis_no_contesta_no_se_dan_por_borradas(tmp_path, fallo):
+    claves, pedido = _ejecutar_paginas(
+        tmp_path, _script_de_paginas(), vhost=_VHOST_REDIS, claves=_claves_redis(_PROPIAS), **fallo
+    )
+    assert claves["paginas_redis"] == "fallo"
+    assert not [p for p in pedido if p.startswith("unlink")]
+
+
+def test_las_paginas_se_borran_como_root_y_despues_de_los_objetos(monkeypatch):
+    s = _sitio_para_vaciar(paginas=(0, _DOS_PAGINAS))
+    como_root = []
+    original = s.remoto.como_root
+    monkeypatch.setattr(
+        s.remoto, "como_root", lambda script, **k: como_root.append(script) or original(script, **k)
+    )
+    resultado = cache.vaciar(s)
+    assert resultado["hecho"][4:] == ["Redis", "nginx: 214 páginas"] and resultado["avisos"] == []
+    (script,) = como_root
+    assert script.startswith("D=ejemplo.com\n")
+    ordenes = _ordenes(s.remoto)
+    puestos = [next(i for i, o in enumerate(ordenes) if m in o)
+               for m in ("WIE_P", "grep -alE", "resolve")]
+    assert puestos == sorted(puestos)
+
+
+@pytest.mark.parametrize(
+    "salida, hecho",
+    [("WIE\tnginx\t1\nWIE\tpaginas_redis\t3\n", ["nginx: 1 página", "páginas en Redis: 3"]),
+     ("WIE\tnginx\t0\nWIE\tpaginas_redis\tno\n", ["nginx: 0 páginas"])],
+)
+def test_se_cuentan_las_paginas_borradas(salida, hecho):
+    resultado = cache.vaciar(_sitio_para_vaciar(paginas=(0, salida)))
+    assert resultado["hecho"][5:] == hecho and resultado["avisos"] == []
+
+
+@pytest.mark.parametrize(
+    "paginas, ordenes",
+    [((1, ""), ["sudo find /var/run/nginx-cache", "redis-cli --scan"]),
+     ((0, "WIE\tnginx\t2\nWIE\tpaginas_redis\tfallo\n"), ["redis-cli --scan"])],
+)
+def test_si_fallan_las_paginas_se_dice_como_borrarlas(paginas, ordenes):
+    resultado = cache.vaciar(_sitio_para_vaciar(paginas=paginas))
+    (aviso,) = resultado["avisos"]
+    assert all(orden in aviso for orden in ordenes)
+    assert ("sudo find" in aviso) is (len(ordenes) == 2)
+    assert "Redis" in resultado["hecho"] and resultado["portada"] == "200"
+
+
+@pytest.mark.parametrize("paginas_redis", ["no", "yes"])
+def test_sin_root_se_vacia_lo_demas_y_se_muestra_la_orden(monkeypatch, paginas_redis):
+    respuestas(monkeypatch, "s")
+    r, remoto = _flush(
+        monkeypatch, abrir=_SIN_ROOT, capas=_capas(divi="yes", paginas_redis=paginas_redis)
+    )
+    assert r.exit_code == 2, r.output
+    assert "✓ WP Rocket  ✓ Elementor  ✓ Divi  ✓ transients  ✓ Redis" in r.stdout
+    assert "✓ nginx" not in r.stdout
+    assert "sudo find /var/run/nginx-cache -type f -exec" in r.stdout
+    assert ("redis-cli --scan --pattern 'nginx-cache:http*ejemplo.com/*'" in r.stdout) is (
+        paginas_redis == "yes"
+    )
+    assert "sin root" in next(l for l in r.stdout.splitlines() if l.startswith("Cachés de"))
+    assert not [o for o in _ordenes(remoto) if "grep -alE" in o or "sudo" in o.split("\n")[0]]
+
+
+def test_sin_root_y_sin_paginas_no_se_avisa(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, _ = _flush(monkeypatch, abrir=_SIN_ROOT, capas=_capas(divi="yes", nginx="no"))
+    assert r.exit_code == 0, r.output
+    assert "nginx" not in r.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta la orden con sh")
+def test_la_orden_para_hacerlo_a_mano_borra_solo_las_del_dominio(tmp_path):
+    s = _sitio_para_vaciar()
+    s.root = False
+    s.remoto.reglas.insert(0, ("nginx-cache", 0, _capas(paginas_redis="yes")))
+    (aviso,) = cache.vaciar(s)["avisos"]
+    ordenes = [l.strip() for l in aviso.splitlines()]
+    (nginx,) = [l for l in ordenes if l.startswith("sudo find")]
+    (redis,) = [l for l in ordenes if l.startswith("redis-cli")]
+
+    zona = _zona_con_paginas(tmp_path)
+    nginx = nginx.removeprefix("sudo ").replace("/var/run/nginx-cache", str(zona))
+    subprocess.run([shutil.which("sh"), "-c", nginx], check=True)
+    assert _quedan(zona) == set(_AJENAS) | {"imitada"}
+
+    # `xargs -d` es de GNU: aquí se ejecuta hasta el filtro, con un redis-cli de mentira.
+    filtro, _, borrado = redis.rpartition(" | ")
+    assert borrado == r"xargs -r -d '\n' redis-cli unlink"
+    falso = tmp_path / "redis-cli"
+    lista = "".join(f"{c}\n" for c in _claves_redis(_PROPIAS | _AJENAS))
+    falso.write_text(f"#!/bin/sh\nprintf '%s' '{lista}'\n", encoding="utf-8")
+    falso.chmod(0o755)
+    r = subprocess.run(
+        [shutil.which("sh"), "-c", filtro],
+        capture_output=True, text=True, check=True,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert r.stdout.splitlines() == _claves_redis(_PROPIAS)
+
+
+# --- --whole-server ----------------------------------------------------------
+
+_TODO = "vacía Redis y nginx de TODOS los sitios y aplicaciones de este servidor"
+
+
+def _limpiezas(remoto):
+    return [o for o in _ordenes(remoto) if "wo clean" in o]
+
+
+@pytest.mark.parametrize("args, respuesta", [((), "s"), ((), "n"), (("--json",), None)])
+def test_sin_whole_server_no_se_ejecuta_wo_clean(monkeypatch, args, respuesta):
+    respuestas(monkeypatch, *([respuesta] if respuesta else []))
+    r, remoto = _flush(monkeypatch, *args)
+    assert _limpiezas(remoto) == [] and _TODO not in r.output
+
+
+def test_vaciar_no_usa_wo_clean_si_no_se_pide():
+    for opciones in ({}, {"paginas": (1, "")}, {"objetos": "sin_prefijo"}):
+        s = _sitio_para_vaciar(**opciones)
+        cache.vaciar(s, poner_prefijo=True)
+        assert _limpiezas(s.remoto) == []
+
+
+def test_whole_server_avisa_antes_de_preguntar_y_usa_wo_clean(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _flush(monkeypatch, "--whole-server", objetos="sin_prefijo")
+    assert r.exit_code == 0, r.output  # Redis sin prefijo ya no queda pendiente
+    assert _TODO in r.stdout and r.stdout.index(_TODO) < r.stdout.index("✓")
+    assert "✓ todo el servidor (wo clean --all)" in r.stdout
+    assert "no tiene prefijo" not in r.stdout.split("✓", 1)[1]
+    assert _limpiezas(remoto) == ["wo clean --all"]
+    assert not [o for o in _ordenes(remoto) if "grep -alE" in o]  # ya va incluido
+    assert "wo clean --all" in json.loads(_historial())["resumen"]
+
+
+def test_whole_server_sin_confirmar_no_hace_nada(monkeypatch):
+    respuestas(monkeypatch, "n")
+    r, remoto = _flush(monkeypatch, "--whole-server")
+    assert r.exit_code == 2 and _TODO in r.stdout
+    _no_ha_vaciado(remoto)
+
+
+def test_whole_server_con_json_no_escribe(monkeypatch):
+    respuestas(monkeypatch)
+    r, remoto = _flush(monkeypatch, "--whole-server", "--json")
+    assert r.exit_code == 0, r.output
+    json.loads(r.stdout)
+    _no_ha_vaciado(remoto)
+
+
+def test_whole_server_sin_wordops_no_hace_nada(monkeypatch):
+    respuestas(monkeypatch)
+    r, remoto = _flush(
+        monkeypatch, "--whole-server", abrir={"permisos": _PERMISOS.replace("wo\tyes", "wo\tno")}
+    )
+    assert r.exit_code == 1, r.output
+    assert "WordOps" in r.output
+    _no_ha_vaciado(remoto)
+
+
+@pytest.mark.parametrize("fallo", ["sin root", "wo falla"])
+def test_whole_server_si_no_puede_muestra_la_orden(fallo):
+    s = _sitio_para_vaciar(objetos="sin_prefijo")
+    s.root = fallo != "sin root"
+    s.remoto.reglas.insert(0, ("wo clean", 1, ""))
+    resultado = cache.vaciar(s, todo_el_servidor=True)
+    assert any("sudo wo clean --all" in a for a in resultado["avisos"])
+    assert any("no tiene prefijo" in a for a in resultado["avisos"])
+    assert "todo el servidor (wo clean --all)" not in resultado["hecho"]
+    assert len(_limpiezas(s.remoto)) == (0 if fallo == "sin root" else 1)
