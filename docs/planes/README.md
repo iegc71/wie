@@ -57,13 +57,12 @@ Completan las guías. Si una guía dice otra cosa, manda esto.
 - **`WIE_JSON `** se busca en cualquier punto de la línea: usa `Sitio.php`, no lo leas a mano.
 - **Constantes con `wp config get`:** una verdadera da `1` en WP-CLI 2.12 y `true` en 3.0.1; una falsa, una línea vacía o `false`.
 - **Multisitio:** si WordPress no responde, se mira la constante `MULTISITE`. Si no se puede saber, los comandos que escriben se niegan.
+- **Nada del sitio se ejecuta como root.** WP-CLI carga `wp-config.php`, `object-cache.php` y los plugins, que un sitio hackeado puede escribir. `abrir_sitio` actúa siempre como el dueño, con `sudo` o `runuser`, y se niega si el dueño es root: no abras un sitio por otro camino, no añadas `--allow-root` ni hagas `chown` después. Para lo del servidor está `como_root`, sin tocar con él la carpeta del sitio.
 - **Copias (`wie/undo.py`).** El usuario web puede escribir en la carpeta de la copia, así que nada de lo que hay ahí decide qué hace root:
   - Un `fichero` con `root=True` se guarda en `/var/backups/wie/<dominio>/<carpeta>/`, solo de root. El manifiesto del sitio lleva su `id`, no su ruta.
   - No admite enlaces ni carpetas: pasa la ruta real (en `sites-enabled` suele haber un enlace).
   - `wp-config.php` se copia sin root, también si está fuera de la raíz: `copia.fichero(s.remoto.cfg)`.
   - Los manifiestos llevan la raíz del sitio, y una copia solo vale para esa raíz.
-  - Si se entra como root, lo del sitio se ejecuta como su dueño con `runuser`; no hace falta `chown`.
-  - Si el dueño del sitio es root, `Copia` se niega.
   - Una entrada de root nace pendiente y se confirma después de escribir el manifiesto del sitio. Un error de SSH no significa que no se escribiera: no la quites.
 - **Volcados:** valen si `db export` sale con 0 y la última línea **empieza** por `-- Dump completed`.
 - **Fotos (`wie/snapshot.py`).** `antes = tomar(s)` y, tras el cambio, `comparar(antes, tomar(s, [p.url for p in antes.paginas]))`:
