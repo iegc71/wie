@@ -1,7 +1,10 @@
 """Cachés de un sitio: nada se conecta a un servidor."""
 
+import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,8 +15,11 @@ from typer.testing import CliRunner
 
 from falsos import respuestas, sitio_falso  # antes que wie.cache
 from test_session import _PERMISOS, _reglas as _reglas_de_abrir, _simular_ssh
+from test_undo import casa  # noqa: F401 -- el fixture del sitio de juguete
 import wie.cache as cache
+import wie.snapshot as snapshot
 from wie.cli import app
+from wie.session import WieError
 
 runner = CliRunner()
 
@@ -1083,3 +1089,808 @@ def test_whole_server_si_no_puede_muestra_la_orden(fallo):
     assert any("no tiene prefijo" in a for a in resultado["avisos"])
     assert "todo el servidor (wo clean --all)" not in resultado["hecho"]
     assert len(_limpiezas(s.remoto)) == (0 if fallo == "sin root" else 1)
+
+
+# --- wie cache redis-enable y redis-disable ----------------------------------
+
+_PROPIO = "wp-content/object-cache.php"
+
+
+_CONTENIDO = "/var/www/ejemplo.com/htdocs/wp-content"
+# Cómo se reconocen en lo enviado al servidor.
+_PONE = 'mv "$T" "$F"'
+_QUITA = 'grep -q \'Redis Object Cache\' "$F" && rm'
+_VACIA_OBJETOS = "PONER=no"
+_COPIA = 'cp -p "$F" "$B/'
+
+
+def _mirada(
+    objetos="no", *, prefijo="no", selectivo="no", plugin="no", carga="yes", quien=None,
+    dropin=_PROPIO,
+):
+    """Lo que contesta el script que mira antes de tocar Redis."""
+    salida = (
+        f"WIE\tcarga\t{carga}\nWIE\tprefijo\t{prefijo}\nWIE\tselectivo\t{selectivo}\n"
+        f"WIE\tobjetos\t{objetos}\nWIE\tplugin\t{plugin}\n"
+        f"WIE\tcontenido\t{_CONTENIDO}\nWIE\tplugins\t{_CONTENIDO}/plugins\n"
+    )
+    salida += f"WIE\tdropin\t{dropin}\n" if dropin else ""
+    return salida + (f"WIE\tobject-cache.php\t{quien}\n" if quien else "")
+
+
+# La caché activa como la deja `redis-enable`, y una activa sin prefijo.
+_ACTIVA_SIN_PREFIJO = _mirada("redis", plugin="yes")
+_ACTIVA_CON_PREFIJO = _mirada("redis", prefijo="yes", plugin="yes")
+
+
+_ACTIVO = _mirada("redis", prefijo="yes", selectivo="yes", plugin="yes")
+
+
+def _foto_de(codigo="200"):
+    pagina = snapshot.Pagina("https://ejemplo.com/", codigo, 5000, False, "", "local")
+    return snapshot.Foto([pagina], "", pagina.url)
+
+
+_HAY_REDIS = {"permisos": _PERMISOS + "WIE\tredis\tyes\n"}
+
+
+def _redis(
+    monkeypatch, orden, *args, mirada=None, persiste=True, antes_de=(), fotos=(), abrir=None,
+    despues=None,
+):
+    """Ejecuta `wie cache redis-…` contra un servidor simulado; `antes_de` son reglas que mandan.
+
+    `fotos` son los códigos de la portada en cada foto, en orden; las que falten, 200.
+    `despues` es lo que se ve a partir de la segunda vez que se mira.
+    """
+    cola = list(fotos)
+    monkeypatch.setattr(
+        snapshot, "tomar", lambda s, urls=None: _foto_de(cola.pop(0) if cola else "200")
+    )
+    reglas = []
+    remoto, cerradas = _simular_ssh(monkeypatch, reglas)
+
+    def ultima():
+        return remoto.llamadas[-1][0]
+
+    def leer_prueba():
+        escrito = next(x for x, _ in remoto.llamadas if "wp_cache_set" in x)
+        return re.search(r'"wie_prueba", "([0-9a-f]+)"', escrito)[1] if persiste else ""
+
+    def mirar():
+        veces = sum("WIE_S=" in x for x, _ in remoto.llamadas)
+        if veces > 1 and despues is not None:
+            return despues
+        return _mirada() if mirada is None else mirada
+
+    def copiar():
+        if "object-cache.php" in ultima():
+            existia = "no" if "WIE\tobjetos\tno" in (mirada or _mirada()) else "si"
+            return f"WIE\texistia\t{existia}\n"
+        return "WIE\texistia\tsi\nWIE\tmodo\t640\n"
+
+    reglas += [
+        *antes_de,
+        ("WIE_S=", 0, mirar),
+        ("wp_cache_set", 0, "EXT"),
+        ("wp_cache_get", 0, leer_prueba),
+        ("WIE\\talmacen", 0, "WIE\talmacen\tno\n"),
+        ('mkdir "$C"', 0, "WIE\tn\t1\n"),
+        ("libre_kb", 0, "WIE\tnecesita_kb\t1\nWIE\tlibre_kb\t999999\n"),
+        ('cp -p "$F" "$B/', 0, copiar),
+        ("grep -alE", 0, _SIN_PAGINAS),
+        ("WIE_P", 0, "WIE\tobjetos\tvaciada\n"),
+        ("transient delete", 0, ""),
+        ("-delete", 0, "WIE\tdivi\tno\n"),
+        ("eval-file", 0, _PURGADO),
+        *_reglas_de_abrir(**(_HAY_REDIS if abrir is None else abrir)),
+    ]
+    r = runner.invoke(app, ["cache", orden, "u@vps", "ejemplo.com", *args])
+    assert cerradas == ["u@vps"], r.output
+    return r, remoto
+
+
+# Todo lo que cambiaría algo al activar o quitar Redis.
+_CAMBIOS_DE_REDIS = (
+    "config set", "plugin install", "plugin activate", "plugin deactivate", _PONE, _QUITA,
+    "transient delete", "cache flush", 'mkdir "$C"',
+)
+
+
+def _sin_cambios(remoto):
+    for script in _ordenes(remoto):
+        assert not [v for v in _CAMBIOS_DE_REDIS if v in script], script
+    assert _historial() == ""
+
+
+def _posicion(remoto, texto):
+    return next(i for i, o in enumerate(_ordenes(remoto)) if texto in o)
+
+
+def _reposicion(remoto):
+    """La orden que repone el wp-config.php copiado."""
+    return next(
+        i for i, o in enumerate(_ordenes(remoto)) if 'poner "$B/1"' in o and "wp-config.php" in o
+    )
+
+
+@pytest.mark.parametrize("mirada", [_mirada(), _ACTIVA_SIN_PREFIJO, _ACTIVA_CON_PREFIJO])
+def test_sin_prueba_persistente_se_desactiva_redis_y_se_restaura(monkeypatch, mirada):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=mirada, persiste=False)
+    assert r.exit_code == 1, r.output
+    assert "no se leyó desde otro proceso" in r.output
+    assert "He desactivado la caché de objetos" in r.output
+    assert "wp-config.php como estaba" in r.output
+    ordenes = _ordenes(remoto)
+    prueba = _posicion(remoto, "wp_cache_get")
+    quitar = max(i for i, o in enumerate(ordenes) if _QUITA in o)
+    # Antes de quitarlo se vacían las claves de este sitio.
+    assert any(_VACIA_OBJETOS in o for o in ordenes[prueba:quitar])
+    assert quitar < _reposicion(remoto)
+    assert _historial() == ""
+
+
+@pytest.mark.parametrize("paso", ["config set WP_REDIS_PREFIX", "plugin install", _PONE])
+@pytest.mark.parametrize("codigo", [1, 124])  # falla, o no contesta a tiempo
+def test_si_falla_un_paso_se_restaura_sin_el_mensaje_de_wordpress(monkeypatch, paso, codigo):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", antes_de=[(paso, codigo, _ROTO[1])])
+    assert r.exit_code == 1, r.output
+    assert "no he activado Redis" in r.output and _SECRETO not in r.output
+    assert _posicion(remoto, paso) < _reposicion(remoto)
+    assert not [o for o in _ordenes(remoto) if "wp_cache_get" in o]
+    assert _historial() == ""
+
+
+def test_si_no_llega_a_probarse_no_se_quita_una_cache_que_ya_estaba(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-enable", mirada=_ACTIVA_CON_PREFIJO,
+        antes_de=[("wpx plugin install", 1, "")],
+    )
+    assert r.exit_code == 1, r.output
+    assert not [o for o in _ordenes(remoto) if _QUITA in o]
+    assert _reposicion(remoto)
+
+
+def test_interrumpir_la_activacion_la_deshace(monkeypatch):
+    def cortar():
+        raise KeyboardInterrupt
+
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", antes_de=[(_PONE, 0, cortar)])
+    assert r.exit_code == 1, r.output
+    assert "interrumpido" in r.output
+    assert _posicion(remoto, _QUITA) < _reposicion(remoto)
+
+
+@pytest.mark.parametrize("orden", ["redis-enable", "redis-disable"])
+@pytest.mark.parametrize("args", [(), ("--json",)])
+def test_con_un_object_cache_de_otro_plugin_no_se_cambia_nada(monkeypatch, orden, args):
+    respuestas(monkeypatch)  # una pregunta fallaría
+    r, remoto = _redis(
+        monkeypatch, orden, *args, mirada=_mirada("ajena", quien="LiteSpeed")
+    )
+    assert r.exit_code == 1, r.output
+    texto = json.loads(r.stdout)["error"] if args else r.output
+    assert "LiteSpeed" in texto and "de otro plugin" in texto
+    _sin_cambios(remoto)
+
+
+@pytest.mark.parametrize("args", [(), ("--json",)])
+@pytest.mark.parametrize("wordops", ["yes", "no"])
+def test_sin_redis_en_el_servidor_se_dice_como_instalarlo(monkeypatch, args, wordops):
+    respuestas(monkeypatch)
+    permisos = _PERMISOS.replace("wo\tyes", f"wo\t{wordops}") + "WIE\tredis\tno\n"
+    r, remoto = _redis(monkeypatch, "redis-enable", *args, abrir={"permisos": permisos})
+    assert r.exit_code == 1, r.output
+    assert "sudo wo stack install --redis" in (json.loads(r.stdout)["error"] if args else r.output)
+    _sin_cambios(remoto)
+
+
+def test_activar_redis_copia_antes_prueba_y_vacia(monkeypatch):
+    cola = respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable")
+    assert r.exit_code == 0, r.output
+    assert cola == []
+    pasos = [
+        _COPIA, f"config set WP_REDIS_PREFIX {_prefijo_de(remoto)} --type=constant",
+        "config set WP_REDIS_SELECTIVE_FLUSH true --raw",
+        "wpx plugin install redis-cache --activate --skip-plugins --skip-themes",
+        _PONE, _VACIA_OBJETOS, "wp_cache_set", "wp_cache_get", "transient delete",
+    ]
+    puestos = [_posicion(remoto, paso) for paso in pasos]
+    assert puestos == sorted(puestos)
+    for i in puestos[1:4] + puestos[5:8]:
+        assert "timeout -k 5" in _ordenes(remoto)[i]
+    for i in puestos[1:4]:
+        assert "export WP_REDIS_SELECTIVE_FLUSH=1\n" in _ordenes(remoto)[i]
+    assert f"C={_CONTENIDO}\nP={_CONTENIDO}/plugins\n" in _ordenes(remoto)[puestos[4]]
+    # El drop-in que no existía se apunta: `wie undo` lo quita junto con el prefijo.
+    copiados = [o for o in _ordenes(remoto) if _COPIA in o]
+    assert "wp-config.php" in copiados[0] and _PROPIO in copiados[1]
+    assert not [o for o in _ordenes(remoto) if _QUITA in o]
+    assert "✓" in r.stdout and "Redis activado" in r.stdout
+    apuntes = [json.loads(l) for l in _historial().splitlines()]
+    assert [a["comando"] for a in apuntes] == ["cache redis-enable"]
+
+
+def test_una_cache_sin_prefijo_se_quita_y_se_vuelve_a_poner(monkeypatch):
+    # Reponer solo wp-config.php la devolvería a claves viejas que no se pueden vaciar.
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=_ACTIVA_SIN_PREFIJO)
+    assert r.exit_code == 0, r.output
+    assert "quedará desactivada" in r.stdout and "sin prefijo" in r.stdout
+    ordenes = _ordenes(remoto)
+    copias = [i for i, o in enumerate(ordenes) if _COPIA in o]
+    puestos = [copias[0], _posicion(remoto, _QUITA), copias[1], _posicion(remoto, _PONE)]
+    assert puestos == sorted(puestos) and _PROPIO in ordenes[copias[1]]
+
+
+def test_si_no_se_puede_quitar_la_cache_sin_prefijo_no_se_cambia_nada(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-enable", mirada=_ACTIVA_SIN_PREFIJO, antes_de=[(_QUITA, 1, "")]
+    )
+    assert r.exit_code == 1, r.output
+    assert "No he cambiado nada" in r.output
+    enviado = _ordenes(remoto)
+    assert not [o for o in enviado if "plugin install" in o or _PONE in o or 'poner "$B/' in o]
+    assert not [o for o in enviado if "wpx config set" in o and "WIE_P" not in o]
+    assert _historial() == ""
+
+
+@pytest.mark.parametrize("mirada, dicho", [
+    (_ACTIVA_SIN_PREFIJO, "no tiene prefijo"),
+    (_mirada("redis", prefijo="yes", plugin="yes", dropin=None), "fuera de la raíz"),
+])
+def test_el_resumen_avisa_de_que_wie_undo_no_la_repondra(monkeypatch, mirada, dicho):
+    respuestas(monkeypatch, "n")
+    r, _ = _redis(monkeypatch, "redis-disable", mirada=mirada)
+    assert r.exit_code == 2, r.output
+    assert dicho in r.output and "`wie undo` no repondrá" in r.output
+
+
+def test_solo_se_ponen_las_constantes_que_faltan(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=_mirada(prefijo="yes"))
+    assert r.exit_code == 0, r.output
+    enviado = "\n".join(_ordenes(remoto))
+    assert "wpx config set WP_REDIS_PREFIX ejemplo.com" not in enviado
+    assert "wpx config set WP_REDIS_SELECTIVE_FLUSH" in enviado
+    assert "WP_REDIS_PREFIX «" not in r.stdout
+
+
+def test_con_la_cache_ya_activa_y_con_prefijo_no_se_toca_el_dropin(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=_ACTIVA_CON_PREFIJO)
+    assert r.exit_code == 0, r.output
+    (copiado,) = [o for o in _ordenes(remoto) if _COPIA in o]
+    assert "wp-config.php" in copiado
+    assert not [o for o in _ordenes(remoto) if _PONE in o or _QUITA in o]
+    assert "quedará desactivada" in r.stdout
+
+
+@pytest.mark.parametrize("args", [(), ("--json",)])
+@pytest.mark.parametrize("objetos", ["no", "redis"])
+def test_si_no_se_puede_copiar_la_ruta_del_dropin_no_se_activa(monkeypatch, args, objetos):
+    # wp-content fuera de la raíz: `wie undo` dejaría Redis activo y sin prefijo.
+    respuestas(monkeypatch)
+    r, remoto = _redis(
+        monkeypatch, "redis-enable", *args, mirada=_mirada(objetos, dropin=None)
+    )
+    assert r.exit_code == 1, r.output
+    texto = json.loads(r.stdout)["error"] if args else r.output
+    assert "fuera de la raíz" in texto and "No he cambiado nada" in texto
+    _sin_cambios(remoto)
+
+
+@pytest.mark.parametrize("orden, mirada", [("redis-enable", _mirada()), ("redis-disable", _ACTIVO)])
+def test_redis_sin_confirmar_no_cambia_nada(monkeypatch, orden, mirada):
+    respuestas(monkeypatch, "n")
+    r, remoto = _redis(monkeypatch, orden, mirada=mirada)
+    assert r.exit_code == 2, r.output
+    assert "No se ha cambiado nada" in r.output
+    _sin_cambios(remoto)
+
+
+@pytest.mark.parametrize("orden", ["redis-enable", "redis-disable"])
+def test_redis_con_json_no_pregunta_ni_cambia_nada(monkeypatch, orden):
+    respuestas(monkeypatch)
+    r, remoto = _redis(monkeypatch, orden, "--json", mirada=_ACTIVO)
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout) == {
+        "command": f"cache {orden}", "sitio": "ejemplo.com", "objetos": "redis",
+        "prefijo": True, "plugin": True,
+    }
+    _sin_cambios(remoto)
+
+
+@pytest.mark.parametrize("mirada", [_mirada(carga="no"), ""])
+def test_sin_poder_mirar_wordpress_no_se_activa(monkeypatch, mirada):
+    respuestas(monkeypatch)
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=mirada)
+    assert r.exit_code == 1, r.output
+    _sin_cambios(remoto)
+
+
+def _resumen_apuntado():
+    return json.loads(_historial().splitlines()[-1])["resumen"]
+
+
+@pytest.mark.parametrize("orden, mirada", [("redis-enable", _mirada()), ("redis-disable", _ACTIVO)])
+def test_si_la_web_empeora_se_ofrece_volver_atras(monkeypatch, orden, mirada):
+    cola = respuestas(monkeypatch, "s", "s")
+    preguntas = []
+    original = cache._si
+    monkeypatch.setattr(
+        cache, "_si", lambda p, default="n": preguntas.append((p, default)) or original(p, default)
+    )
+    # antes, la de `vaciar`, y la de después
+    r, remoto = _redis(monkeypatch, orden, mirada=mirada, fotos=("200", "200", "500"))
+    assert r.exit_code == 2, r.output
+    assert "Ha empeorado" in r.output and cola == []
+    assert preguntas[-1] == ("¿Volver atrás? [s/n]", "s")
+    reponer = max(i for i, o in enumerate(_ordenes(remoto)) if 'poner "$B/1"' in o)
+    assert reponer > _posicion(remoto, "transient delete")
+    assert any("transient delete" in o for o in _ordenes(remoto)[reponer:])  # se vacía otra vez
+    if orden == "redis-disable":
+        activar = _posicion(remoto, "wpx plugin activate redis-cache --skip-plugins --skip-themes")
+        assert activar < reponer
+    assert "vuelto atrás" in _resumen_apuntado()
+
+
+@pytest.mark.parametrize("codigo", [1, 124])
+def test_aunque_el_plugin_no_se_active_se_repone_el_dropin(monkeypatch, codigo):
+    respuestas(monkeypatch, "s", "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-disable", mirada=_ACTIVO, fotos=("200", "200", "500"),
+        antes_de=[("plugin activate", codigo, "")],
+    )
+    assert r.exit_code == 1, r.output
+    assert _posicion(remoto, "plugin activate") < _posicion(remoto, 'poner "$B/1"')
+    assert "No pude activar el plugin" in r.output
+    assert "vuelto atrás" not in _resumen_apuntado()
+
+
+@pytest.mark.parametrize("orden, mirada", [("redis-enable", _mirada()), ("redis-disable", _ACTIVO)])
+def test_una_vuelta_atras_fallida_no_se_apunta_como_hecha(monkeypatch, orden, mirada):
+    respuestas(monkeypatch, "s", "s")
+    stderr = "\x1b[31m" + "x" * 400 + " motivo-final"
+    r, _ = _redis(
+        monkeypatch, orden, mirada=mirada, fotos=("200", "200", "500"),
+        antes_de=[('poner "$B/1"', 4, stderr)],
+    )
+    assert r.exit_code == 1, r.output
+    assert "no he podido volver atrás del todo" in r.output
+    assert "motivo-final" in r.output and "\x1b" not in r.output
+    assert "vuelto atrás" not in _resumen_apuntado()
+
+
+def test_sin_copia_al_volver_atras_se_pone_un_prefijo_antes_del_dropin(monkeypatch):
+    respuestas(monkeypatch, "s", "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-disable", mirada=_ACTIVA_SIN_PREFIJO, fotos=("200", "200", "500"),
+        antes_de=[(_VACIA_OBJETOS, 0, "WIE\tobjetos\tsin_prefijo\n")],
+    )
+    assert r.exit_code == 2, r.output
+    prefijo = _posicion(remoto, f"wpx config set WP_REDIS_PREFIX {_prefijo_de(remoto)}")
+    assert _posicion(remoto, _QUITA) < prefijo < _posicion(remoto, _PONE)
+    assert f"prefijo «{_prefijo_de(remoto)}»" in r.output
+    assert "vuelto atrás" in _resumen_apuntado()
+
+
+@pytest.mark.parametrize("fallo", ["config set", _PONE])
+def test_sin_copia_si_no_se_puede_reponer_se_dice(monkeypatch, fallo):
+    respuestas(monkeypatch, "s", "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-disable", mirada=_ACTIVA_SIN_PREFIJO, fotos=("200", "200", "500"),
+        antes_de=[(_VACIA_OBJETOS, 0, "WIE\tobjetos\tsin_prefijo\n"), (fallo, 1, "")],
+    )
+    assert r.exit_code == 1, r.output
+    assert "vuelto atrás" not in _resumen_apuntado()
+    if fallo == "config set":  # sin prefijo no se pone: serviría datos viejos
+        assert not [o for o in _ordenes(remoto) if _PONE in o]
+
+
+@pytest.mark.parametrize("orden, mirada, persiste, fotos", [
+    ("redis-enable", _mirada(), True, ()),
+    ("redis-enable", _ACTIVA_SIN_PREFIJO, True, ()),
+    ("redis-enable", _mirada(), False, ()),
+    ("redis-enable", _ACTIVA_CON_PREFIJO, False, ()),
+    ("redis-enable", _mirada(), True, ("200", "200", "500")),
+    ("redis-disable", _ACTIVO, True, ()),
+    ("redis-disable", _ACTIVO, True, ("200", "200", "500")),
+    ("redis-disable", _ACTIVA_SIN_PREFIJO, True, ("200", "200", "500")),
+])
+def test_nunca_se_usa_lo_que_vacia_el_redis_de_todos(
+    monkeypatch, orden, mirada, persiste, fotos
+):
+    """`wp redis enable|disable` y desactivar el plugin cargado hacen `flushdb`."""
+    respuestas(monkeypatch, "s", "s")
+    _, remoto = _redis(monkeypatch, orden, mirada=mirada, persiste=persiste, fotos=fotos)
+    enviado = _ordenes(remoto)
+    assert not [o for o in enviado if "redis enable" in o or "redis disable" in o]
+    lineas = [l for o in enviado for l in o.splitlines()
+              if "wpx plugin deactivate" in l or "wpx plugin activate" in l
+              or "wpx plugin install" in l]
+    assert all("--skip-plugins --skip-themes" in l for l in lineas), lineas
+
+
+def test_si_la_web_empeora_y_no_se_vuelve_atras_queda_activado(monkeypatch):
+    respuestas(monkeypatch, "s", "n")
+    r, remoto = _redis(monkeypatch, "redis-enable", fotos=("200", "200", "500"))
+    assert r.exit_code == 2, r.output
+    assert not [o for o in _ordenes(remoto) if _QUITA in o or 'poner "$B/' in o]
+
+
+def test_quitar_redis_vacia_antes_solo_este_sitio_y_borra_el_dropin(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=_ACTIVO)
+    assert r.exit_code == 0, r.output
+    pasos = [_VACIA_OBJETOS, _COPIA, _QUITA,
+             "wpx plugin deactivate redis-cache --skip-plugins --skip-themes", "transient delete"]
+    puestos = [_posicion(remoto, paso) for paso in pasos]
+    assert puestos == sorted(puestos)
+    for i in (puestos[0], puestos[3]):
+        assert "timeout -k 5" in _ordenes(remoto)[i]
+    assert _PROPIO in _ordenes(remoto)[puestos[1]]
+    assert not [o for o in _ordenes(remoto) if "wpx config set" in o and "WIE_P" not in o]
+    assert not [o for o in _ordenes(remoto) if "config delete" in o]
+    assert "Caché de objetos quitada" in r.stdout
+    assert json.loads(_historial())["comando"] == "cache redis-disable"
+
+
+@pytest.mark.parametrize("estado", ["sin_prefijo", "fallo"])
+def test_sin_poder_vaciar_sus_claves_no_se_guarda_el_dropin(monkeypatch, estado):
+    # Reponerlo más tarde serviría datos antiguos.
+    respuestas(monkeypatch, "s")
+    mirada = _ACTIVA_SIN_PREFIJO if estado == "sin_prefijo" else _ACTIVA_CON_PREFIJO
+    r, remoto = _redis(
+        monkeypatch, "redis-disable", mirada=mirada,
+        antes_de=[(_VACIA_OBJETOS, 0, f"WIE\tobjetos\t{estado}\n")],
+    )
+    assert r.exit_code == 2, r.output
+    assert _posicion(remoto, _QUITA)
+    assert not [o for o in _ordenes(remoto) if _COPIA in o]
+    assert "`wie undo` no repondrá la caché de objetos" in r.output
+    assert "wie cache redis-enable" in r.output
+    if estado == "sin_prefijo":  # se sabe antes de preguntar
+        assert r.output.index("no repondrá") < r.output.index("Caché de objetos quitada")
+
+
+def test_si_no_se_puede_borrar_el_dropin_no_se_desactiva_el_plugin(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=_ACTIVO, antes_de=[(_QUITA, 1, "")])
+    assert r.exit_code == 1, r.output
+    assert "sigue activa" in r.output
+    assert not [o for o in _ordenes(remoto) if "plugin deactivate" in o]
+    assert _historial() == ""
+
+
+@pytest.mark.parametrize("codigo", [1, 124])
+def test_si_el_plugin_no_se_desactiva_es_un_aviso(monkeypatch, codigo):
+    respuestas(monkeypatch, "s")
+    r, _ = _redis(
+        monkeypatch, "redis-disable", mirada=_ACTIVO, antes_de=[("plugin deactivate", codigo, "")]
+    )
+    assert r.exit_code == 2, r.output
+    assert "plugin redis-cache sigue activo" in r.output
+
+
+def test_sin_redis_activado_no_hay_nada_que_quitar(monkeypatch):
+    respuestas(monkeypatch)
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=_mirada())
+    assert r.exit_code == 2, r.output
+    assert "no hay nada que quitar" in r.output
+    _sin_cambios(remoto)
+
+
+# --- redis-disable cuando WordPress no carga: no se sabe, que no es «no» ------
+
+_NO_CARGA = _mirada("redis", carga="no", prefijo="", selectivo="", plugin="")
+_SIN_VACIADO = (_VACIA_OBJETOS, 0, "WIE\tobjetos\tfallo\n")
+
+
+def _config_suelto(remoto):
+    """Los `config set` que no son del script que vacía."""
+    return [o for o in _ordenes(remoto) if "wpx config set" in o and "WIE_P" not in o]
+
+
+def test_sin_saber_el_prefijo_no_se_afirma_que_no_lo_hay(monkeypatch):
+    respuestas(monkeypatch, "n")
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=_NO_CARGA)
+    assert r.exit_code == 2, r.output
+    assert "WordPress no carga" in r.output and "no sé si" in r.output
+    assert "no tiene prefijo" not in r.output
+    assert "`wie undo` no vuelve a activar el plugin" in r.output
+    _sin_cambios(remoto)
+
+
+def test_sin_saber_el_prefijo_en_json_queda_en_null(monkeypatch):
+    respuestas(monkeypatch)
+    r, _ = _redis(monkeypatch, "redis-disable", "--json", mirada=_NO_CARGA)
+    datos = json.loads(r.stdout)
+    assert datos["prefijo"] is None and datos["plugin"] is None and datos["objetos"] == "redis"
+
+
+def test_tras_quitar_el_dropin_se_vuelve_a_mirar_el_plugin(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-disable", mirada=_NO_CARGA, despues=_mirada(plugin="yes"),
+        antes_de=[_SIN_VACIADO],
+    )
+    assert r.exit_code == 2, r.output  # no se pudieron vaciar las claves
+    quitar = _posicion(remoto, _QUITA)
+    desactivar = _posicion(remoto, "wpx plugin deactivate redis-cache")
+    assert any("WIE_S=" in o for o in _ordenes(remoto)[quitar:desactivar])
+    assert "plugin redis-cache sigue" not in r.output
+
+
+def test_si_aun_no_se_sabe_del_plugin_se_avisa(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=_NO_CARGA, antes_de=[_SIN_VACIADO])
+    assert r.exit_code == 2, r.output
+    assert "No sé si el plugin redis-cache sigue activo" in r.output
+    assert not [o for o in _ordenes(remoto) if "plugin deactivate" in o]
+
+
+@pytest.mark.parametrize("despues", [None, _mirada(plugin="yes")])
+def test_sin_saber_el_prefijo_la_vuelta_atras_no_lo_pisa(monkeypatch, despues):
+    respuestas(monkeypatch, "s", "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-disable", mirada=_NO_CARGA, despues=despues,
+        fotos=("200", "200", "500"), antes_de=[_SIN_VACIADO],
+    )
+    assert r.exit_code == 1, r.output
+    assert not _config_suelto(remoto)
+    assert not [o for o in _ordenes(remoto) if _PONE in o]
+    assert "wie cache redis-enable" in r.output
+    assert "vuelto atrás" not in _resumen_apuntado()
+
+
+def test_sin_wordpress_ni_dropin_no_se_dice_que_redis_no_esta(monkeypatch):
+    respuestas(monkeypatch)
+    mirada = _mirada(carga="no", prefijo="", selectivo="", plugin="")
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=mirada)
+    assert r.exit_code == 2, r.output
+    assert "no sé si el plugin" in r.output and "no está activado" not in r.output
+    _sin_cambios(remoto)
+
+
+@pytest.mark.parametrize("mirada", [_ACTIVO, _mirada(plugin="yes")])
+def test_quitar_redis_dice_que_wie_undo_no_activa_el_plugin(monkeypatch, mirada):
+    respuestas(monkeypatch, "n")
+    r, _ = _redis(monkeypatch, "redis-disable", mirada=mirada)
+    assert "`wie undo` no vuelve a activar el plugin" in r.output
+
+
+# --- volver atrás de redis-enable: el plugin que activó wie -------------------
+
+_DESACTIVA = "wpx plugin deactivate redis-cache --skip-plugins --skip-themes"
+
+
+@pytest.mark.parametrize("persiste, fotos", [(False, ()), (True, ("200", "200", "500"))])
+def test_al_volver_atras_se_desactiva_el_plugin_que_activo_wie(monkeypatch, persiste, fotos):
+    respuestas(monkeypatch, "s", "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", persiste=persiste, fotos=fotos)
+    assert r.exit_code == (1 if not persiste else 2), r.output
+    reponer = max(i for i, o in enumerate(_ordenes(remoto)) if 'poner "$B/1"' in o)
+    assert _posicion(remoto, _DESACTIVA) > reponer  # ya sin el drop-in
+
+
+@pytest.mark.parametrize("mirada", [_mirada(plugin="yes"), _ACTIVA_CON_PREFIJO])
+def test_un_plugin_que_ya_estaba_activo_no_se_desactiva(monkeypatch, mirada):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=mirada, persiste=False)
+    assert r.exit_code == 1, r.output
+    assert not [o for o in _ordenes(remoto) if "plugin deactivate" in o]
+
+
+@pytest.mark.parametrize("fotos, persiste", [((), False), (("200", "200", "500"), True)])
+def test_si_no_se_desactiva_el_plugin_la_vuelta_atras_queda_incompleta(
+    monkeypatch, fotos, persiste
+):
+    respuestas(monkeypatch, "s", "s")
+    r, _ = _redis(
+        monkeypatch, "redis-enable", persiste=persiste, fotos=fotos,
+        despues=_mirada(plugin="yes"), antes_de=[("plugin deactivate", 1, "")],
+    )
+    assert r.exit_code == 1, r.output
+    assert "No pude desactivar el plugin redis-cache" in r.output
+    assert "vuelto atrás" not in _historial()
+
+
+def test_si_el_plugin_no_llego_a_instalarse_no_se_avisa_de_el(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, _ = _redis(
+        monkeypatch, "redis-enable",
+        antes_de=[("plugin install", 1, ""), ("plugin deactivate", 1, "")],
+    )
+    assert r.exit_code == 1, r.output
+    assert "No pude desactivar el plugin" not in r.output
+
+
+# --- el prefijo que pone wie --------------------------------------------------
+
+
+def _prefijo_de(remoto):
+    return f"ejemplo.com-{hashlib.sha256(remoto.root.encode()).hexdigest()[:4]}:"
+
+
+def test_el_prefijo_es_unico_por_instalacion(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable")
+    assert r.exit_code == 0, r.output
+    assert re.fullmatch(r"ejemplo\.com-[0-9a-f]{4}:", _prefijo_de(remoto))
+    assert f"WP_REDIS_PREFIX «{_prefijo_de(remoto)}»" in r.stdout
+    assert any(f"config set WP_REDIS_PREFIX {_prefijo_de(remoto)} " in o for o in _ordenes(remoto))
+    otro = sitio_falso([])
+    otro.remoto.root = "/var/www/ejemplo.com/copia"
+    assert cache._prefijo(otro) != _prefijo_de(remoto)
+
+
+# Con `sh` sobre un WordPress de juguete: lo que de verdad queda en disco.
+
+_WP_REDIS = r"""#!/bin/sh
+D=__DATOS__
+shift
+echo "$*" >> "$D/wp.log"
+case "$1 $2 $3" in
+  "eval "*) case "$2" in
+      *WIE_S=*) php -r 'require $argv[1]; eval($argv[2]);' "$D/previo.php" "$2" ;;
+      *WIE_C=*) printf '\nWIE_C=%s\n' __CONTENIDO__ ;;
+      *WIE_P=*) grep -q WP_REDIS_PREFIX __CFG__ && echo WIE_P=si || echo WIE_P=no ;;
+      *wp_cache_set*) printf EXT; printf %s "$2" | sed 's/.*"wie_prueba", "\([0-9a-f]*\)".*/\1/' > "$D/token" ;;
+      *wp_cache_get*) [ -e "$D/no-persiste" ] || cat "$D/token" ;;
+    esac ;;
+  "cache flush "*) ;;
+  "config set "*) echo "define('$3', 1);" >> __CFG__ ;;
+  "plugin is-active redis-cache") [ -e "$D/plugin" ] ;;
+  "plugin install redis-cache") : > "$D/plugin"
+    mkdir -p __CONTENIDO__/plugins/redis-cache/includes
+    echo '// Redis Object Cache, del plugin' > __CONTENIDO__/plugins/redis-cache/includes/object-cache.php ;;
+  "plugin deactivate redis-cache") rm -f "$D/plugin" ;;
+  *) echo "orden no prevista: $*" >&2; exit 9 ;;
+esac
+"""
+
+_CONFIG = "<?php // viejo\n"
+
+con_sh_y_php = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("php") is None, reason="ejecuta sh y php"
+)
+
+
+def _juguete(casa, tmp_path, *, contenido="wp-content", dropin=None, constantes=""):
+    """El sitio de `casa` con un WP-CLI de mentira que instala el plugin y prueba la caché."""
+    datos = tmp_path / "datos"
+    datos.mkdir()
+    carpeta = casa.raiz / contenido
+    carpeta.mkdir(exist_ok=True)
+    if dropin is not None:
+        (carpeta / "object-cache.php").write_text(dropin, encoding="utf-8")
+    (datos / "previo.php").write_text(
+        f"<?php\ndefine('WP_CONTENT_DIR', {json.dumps(str(carpeta))});\n"
+        f"define('WP_PLUGIN_DIR', {json.dumps(str(carpeta / 'plugins'))});\n{constantes}\n",
+        encoding="utf-8",
+    )
+    casa.binario(
+        "wp",
+        _WP_REDIS.replace("__DATOS__", shlex.quote(str(datos)))
+        .replace("__CFG__", shlex.quote(casa.s.remoto.cfg))
+        .replace("__CONTENIDO__", shlex.quote(str(carpeta))),
+    )
+    config = Path(casa.s.remoto.cfg)
+    config.write_text(_CONFIG, encoding="utf-8")
+    return datos, carpeta / "object-cache.php", config
+
+
+_DEL_PLUGIN = "// Redis Object Cache, del plugin\n"
+_VIEJO = "<?php // Redis Object Cache, el de antes\n"
+_PROPIO_EN_PHP = "define('WP_REDIS_PREFIX', 'x:');define('WP_REDIS_SELECTIVE_FLUSH', true);"
+
+
+@con_sh_y_php
+@pytest.mark.parametrize("contenido", ["wp-content", "app"])
+def test_sh_activar_y_deshacer_quita_tambien_el_dropin(casa, tmp_path, contenido):
+    datos, dropin, config = _juguete(casa, tmp_path, contenido=contenido)
+    claves = cache._mirar_redis(casa.s)
+    assert claves["objetos"] == "no" and claves["dropin"] == f"{contenido}/object-cache.php"
+    assert (claves["carga"], claves["prefijo"], claves["plugin"]) == ("yes", "no", "no")
+    copia = cache._activar(casa.s, claves)
+    assert dropin.read_text(encoding="utf-8") == _DEL_PLUGIN
+    assert dropin.stat().st_mode & 0o777 == 0o644
+    assert not list(dropin.parent.glob(".wie.*"))
+    assert "WP_REDIS_PREFIX" in config.read_text(encoding="utf-8")
+    assert copia.estado == "hecha"
+    copia.restaurar()  # lo que hace `wie undo`
+    assert not dropin.exists() and config.read_text(encoding="utf-8") == _CONFIG
+
+
+@con_sh_y_php
+def test_sh_deshacer_tras_activar_sobre_una_cache_sin_prefijo_no_la_repone(casa, tmp_path):
+    _, dropin, config = _juguete(casa, tmp_path, dropin=_VIEJO)
+    copia = cache._activar(casa.s, cache._mirar_redis(casa.s))
+    assert dropin.read_text(encoding="utf-8") == _DEL_PLUGIN
+    copia.restaurar()
+    assert not dropin.exists() and config.read_text(encoding="utf-8") == _CONFIG
+
+
+@con_sh_y_php
+@pytest.mark.parametrize("dropin_previo", [None, _VIEJO])
+def test_sh_sin_persistencia_queda_sin_cache_y_con_su_wp_config(casa, tmp_path, dropin_previo):
+    datos, dropin, config = _juguete(casa, tmp_path, dropin=dropin_previo)
+    (datos / "no-persiste").touch()
+    with pytest.raises(WieError, match="no he activado Redis"):
+        cache._activar(casa.s, cache._mirar_redis(casa.s))
+    assert not dropin.exists() and config.read_text(encoding="utf-8") == _CONFIG
+    pedido = (datos / "wp.log").read_text(encoding="utf-8")
+    assert "redis enable" not in pedido and "redis disable" not in pedido
+
+
+@con_sh_y_php
+def test_sh_quitar_con_prefijo_vacia_borra_y_se_puede_deshacer(casa, tmp_path):
+    datos, dropin, config = _juguete(casa, tmp_path, dropin=_VIEJO, constantes=_PROPIO_EN_PHP)
+    config.write_text("<?php // WP_REDIS_PREFIX\n", encoding="utf-8")
+    copia, avisos = cache._desactivar(casa.s, cache._mirar_redis(casa.s))
+    assert not dropin.exists() and avisos == []
+    assert "cache flush" in (datos / "wp.log").read_text(encoding="utf-8")
+    copia.restaurar()
+    assert dropin.read_text(encoding="utf-8") == _VIEJO
+
+
+@con_sh_y_php
+def test_sh_quitar_sin_prefijo_no_vacia_ni_guarda_el_dropin(casa, tmp_path):
+    datos, dropin, config = _juguete(casa, tmp_path, dropin=_VIEJO)
+    copia, avisos = cache._desactivar(casa.s, cache._mirar_redis(casa.s))
+    assert not dropin.exists() and copia.elementos == []
+    assert "no repondrá" in avisos[0]
+    assert "cache flush" not in (datos / "wp.log").read_text(encoding="utf-8")
+    assert config.read_text(encoding="utf-8") == _CONFIG
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+def test_sh_los_scripts_del_dropin_no_pisan_ni_borran_el_de_otro(tmp_path):
+    ajeno = tmp_path / "object-cache.php"
+    ajeno.write_text("<?php // LiteSpeed\n", encoding="utf-8")
+    for script in (cache._PONER_DROPIN_SCRIPT, cache._QUITAR_DROPIN_SCRIPT):
+        previo = f"C={shlex.quote(str(tmp_path))}\nP={shlex.quote(str(tmp_path))}\n"
+        r = subprocess.run([shutil.which("sh"), "-c", previo + script], capture_output=True)
+        assert r.returncode != 0
+        assert ajeno.read_text(encoding="utf-8") == "<?php // LiteSpeed\n"
+
+
+@con_sh_y_php
+def test_sh_si_wordpress_no_carga_no_se_sabe_ni_el_prefijo_ni_el_plugin(casa, tmp_path):
+    _juguete(casa, tmp_path, dropin=_VIEJO, constantes="exit(1);")
+    claves = cache._mirar_redis(casa.s)
+    assert (claves["carga"], claves["prefijo"], claves["plugin"]) == ("no", "", "")
+    assert claves["objetos"] == "redis"
+
+
+@con_sh_y_php
+@pytest.mark.parametrize("contenido", ["wp-content", "app"])
+def test_sh_se_dice_de_quien_es_el_object_cache_ajeno(casa, tmp_path, contenido):
+    _juguete(casa, tmp_path, contenido=contenido, dropin="<?php // LiteSpeed Cache\n")
+    claves = cache._mirar_redis(casa.s)
+    assert claves["objetos"] == "ajena" and claves["object-cache.php"] == "LiteSpeed"
+
+
+@con_sh_y_php
+@pytest.mark.parametrize(
+    "constantes, prefijo, selectivo",
+    [("", "no", "no"),
+     ("define('WP_REDIS_PREFIX', '  ');define('WP_REDIS_SELECTIVE_FLUSH', false);", "no", "no"),
+     ("define('WP_REDIS_PREFIX', 'x:');define('WP_REDIS_SELECTIVE_FLUSH', true);", "yes", "yes")],
+)
+def test_sh_del_prefijo_solo_sale_si_o_no(casa, tmp_path, constantes, prefijo, selectivo):
+    _juguete(casa, tmp_path, constantes=constantes)
+    claves = cache._mirar_redis(casa.s)
+    assert (claves["prefijo"], claves["selectivo"]) == (prefijo, selectivo)
+
+
+def test_la_ayuda_incluye_las_ordenes_de_redis():
+    r = runner.invoke(app, ["cache", "--help"])
+    assert "redis-enable" in r.output and "redis-disable" in r.output

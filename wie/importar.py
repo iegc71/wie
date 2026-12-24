@@ -1324,11 +1324,11 @@ def _caches_y_redis(remoto: _Remoto, plan: Plan) -> dict:
             "Revisa la configuración de Redis o desactiva wp-content/object-cache.php."
         )
     elif plan.redis:
+        # Nada de `wp redis enable`: vacía el Redis de todos los sitios del servidor.
         _aviso_echo(
             "Redis funciona en el VPS, pero el sitio importado no lo usa (su wp-content no "
-            "trae el drop-in de Redis). Para activarlo, en el VPS: "
-            f"`wp --path={plan.root} plugin install redis-cache --activate && "
-            f"wp --path={plan.root} redis enable`."
+            "trae el drop-in de Redis). Para activarlo: "
+            f"`wie cache redis-enable {remoto.servidor} {plan.domain}`."
         )
     else:
         _secundario_echo("Redis: no hay Redis en el VPS; el sitio usa la caché normal de WordPress.")

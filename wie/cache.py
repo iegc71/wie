@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shlex
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -11,14 +12,16 @@ from typing import TYPE_CHECKING
 import typer
 
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
-from wie.cli import _aviso_echo, _error_echo, _exito_echo, _texto_echo, app
-from wie import finding, snapshot  # módulos: pueden estar aún a medio importar
+from wie.cli import _aviso_echo, _error_echo, _exito_echo, _secundario_echo, _texto_echo, app
+from wie import finding, snapshot, undo  # módulos: pueden estar aún a medio importar
 from wie.importar import (
+    _DROPINS_SCRIPT,
     _LIMITE_SERVIDOR,
     _SIN_VACIAR,
     _WP_RAPIDO,
     _a_mano,
     _parse_claves,
+    _probar_redis,
     _si,
     _vaciar_objetos,
     _vaciar_paginas_de,
@@ -150,6 +153,55 @@ echo 'WIE_JSON ' . wp_json_encode([
 """
 
 _TIPOS = {"no": "ninguna", "redis": "redis", "ajena": "otra"}
+
+# `wp redis enable`, `wp redis disable` y desactivar el plugin estando cargado vacían el
+# Redis de TODOS los sitios, con prefijo o sin él (redis-cache 3.1.2): el drop-in se pone
+# y se quita a mano, y las órdenes sobre el plugin no cargan ninguno.
+
+# Lo que hay antes de tocar Redis. El drop-in está en WP_CONTENT_DIR; si WordPress no
+# responde se mira en $R/wp-content. Del prefijo y del vaciado selectivo solo sale sí o
+# no. `dropin` es su ruta desde la raíz, si queda dentro: es lo que se puede copiar.
+# Si WordPress no carga, `prefijo`, `selectivo` y `plugin` salen vacíos: no se sabe.
+_REDIS_SCRIPT = r"""
+I=$(wpx eval 'echo "\nWIE_C=", WP_CONTENT_DIR, "\nWIE_P=", defined("WP_REDIS_PREFIX") && trim((string) WP_REDIS_PREFIX) !== "" ? "yes" : "no", "\nWIE_S=", defined("WP_REDIS_SELECTIVE_FLUSH") && WP_REDIS_SELECTIVE_FLUSH ? "yes" : "no", "\nWIE_D=", WP_PLUGIN_DIR, "\n";' --skip-plugins --skip-themes 2>/dev/null)
+dato() { printf '%s\n' "$I" | sed -n "s/^$1=//p" | tail -n 1; }
+C=$(dato WIE_C)
+K=no; [ -n "$C" ] && K=yes
+printf 'WIE\tcarga\t%s\nWIE\tprefijo\t%s\nWIE\tselectivo\t%s\n' "$K" "$(dato WIE_P)" "$(dato WIE_S)"
+C=${C:-$R/wp-content}
+D=$(dato WIE_D)
+printf 'WIE\tcontenido\t%s\nWIE\tplugins\t%s\n' "$C" "${D:-$C/plugins}"
+T=no; [ -f "$C/object-cache.php" ] && { T=ajena; grep -q 'Redis Object Cache' "$C/object-cache.php" && T=redis; }
+printf 'WIE\tobjetos\t%s\n' "$T"
+A=$(cd -P "$R" 2>/dev/null && pwd -P)
+B=$(cd -P "$C" 2>/dev/null && pwd -P)
+[ -n "$A" ] && case "$B" in "$A"/*) printf 'WIE\tdropin\t%s/object-cache.php\n' "${B#"$A"/}";; esac
+V=
+if [ "$K" = yes ]; then
+  V=no; wpx plugin is-active redis-cache --skip-plugins --skip-themes >/dev/null 2>&1 && V=yes
+fi
+printf 'WIE\tplugin\t%s\n' "$V"
+""" + _DROPINS_SCRIPT.replace("$R/wp-content", "$C")  # de quién es, en esa misma carpeta
+
+# Necesitan C (WP_CONTENT_DIR) y P (WP_PLUGIN_DIR), de `_REDIS_SCRIPT`. No cargan
+# WordPress: valen aunque el drop-in lo rompa. Nunca pisan ni borran el de otro plugin.
+_PONER_DROPIN_SCRIPT = r"""
+F="$C/object-cache.php"
+[ ! -e "$F" ] && [ ! -L "$F" ] || exit 3
+T=$(mktemp "$C/.wie.XXXXXX") || exit 3
+cp "$P/redis-cache/includes/object-cache.php" "$T" && chmod 644 "$T" && mv "$T" "$F" \
+  || { rm -f "$T"; exit 3; }
+"""
+_QUITAR_DROPIN_SCRIPT = r"""
+F="$C/object-cache.php"
+[ -e "$F" ] || [ -L "$F" ] || exit 0
+grep -q 'Redis Object Cache' "$F" && rm -f "$F"
+"""
+
+_SIN_REDIS = (
+    "no hay Redis en el servidor (o no responde), así que no he cambiado nada. Instálalo y "
+    "repite: con WordOps, `sudo wo stack install --redis`."
+)
 
 
 def _session():
@@ -340,6 +392,15 @@ def _vaciar_servidor(s: Sitio, hecho: list[str], avisos: list[str]) -> bool:
     return False
 
 
+def _vaciar_sitio_en_redis(s: Sitio, poner_prefijo: bool = False) -> str:
+    """`_vaciar_objetos` con límite: un object-cache.php en bucle no contesta nunca."""
+    remoto = SimpleNamespace(run=lambda script: snapshot._wp(s, script))
+    try:
+        return _vaciar_objetos(remoto, s.dominio, poner_prefijo)
+    except WieError:
+        return "fallo"
+
+
 def vaciar(s: Sitio, poner_prefijo: bool = False, *, todo_el_servidor: bool = False) -> dict:
     """Vacía las cachés de ese sitio, de dentro afuera, y pide la portada.
 
@@ -374,12 +435,7 @@ def vaciar(s: Sitio, poner_prefijo: bool = False, *, todo_el_servidor: bool = Fa
     else:
         avisos.append("No he podido borrar los transients: comprueba que WordPress carga.")
 
-    # Con límite: un object-cache.php en bucle no contesta nunca.
-    remoto = SimpleNamespace(run=lambda script: snapshot._wp(s, script))
-    try:
-        objetos = _vaciar_objetos(remoto, s.dominio, poner_prefijo)
-    except WieError:
-        objetos = "fallo"
+    objetos = _vaciar_sitio_en_redis(s, poner_prefijo)
     if objetos == "vaciada":
         hecho.append("Redis")
     elif objetos == "prefijo_nuevo":
@@ -469,6 +525,287 @@ def _mostrar_capas(dominio: str, capas: dict) -> None:
     _texto_echo(f"  Páginas en Redis: {si_no[capas['paginas_redis']]}")
 
 
+def _mostrar_vaciado(resultado: dict) -> None:
+    if resultado["hecho"]:
+        _exito_echo("  ".join(f"✓ {nombre}" for nombre in resultado["hecho"]))
+    for aviso in resultado["avisos"]:
+        _aviso_echo(aviso)
+
+
+# --- Activar y quitar Redis ---------------------------------------------------
+
+
+def _wp_redis(s: Sitio, orden: str):
+    """WP-CLI con límite. Si algo vacía la caché de objetos, solo lo de este sitio."""
+    return snapshot._wp(s, "export WP_REDIS_SELECTIVE_FLUSH=1\n" + orden)
+
+
+def _wp_bien(s: Sitio, orden: str) -> bool:
+    try:
+        return _wp_redis(s, orden).returncode == 0
+    except WieError:
+        return False
+
+
+def _dropin(s: Sitio, claves: dict[str, str], script: str) -> bool:
+    """Pone o quita el object-cache.php, como el dueño. Dice si ha ido bien."""
+    variables = f"C={shlex.quote(claves['contenido'])}\nP={shlex.quote(claves['plugins'])}\n"
+    try:
+        return s.remoto.run(variables + script).returncode == 0
+    except WieError:
+        return False
+
+
+def _mirar_redis(s: Sitio) -> dict[str, str]:
+    claves = _parse_claves(snapshot._wp(s, _REDIS_SCRIPT).stdout)
+    if not {"carga", "objetos", "plugin", "contenido", "plugins"} <= claves.keys():
+        raise WieError("no pude mirar la caché de objetos del sitio: vuelve a intentarlo.")
+    return claves
+
+
+def _exigir_dropin_propio(claves: dict[str, str]) -> None:
+    if claves["objetos"] not in ("no", "redis"):
+        de_quien = finding.limpio(claves.get("object-cache.php", "desconocido"))
+        raise WieError(
+            f"el object-cache.php de este sitio es de otro plugin ({de_quien}), no de Redis "
+            "Object Cache: no he cambiado nada. Quítalo desde ese plugin y repite."
+        )
+
+
+def _datos_redis(claves: dict[str, str]) -> dict:
+    """Lo que se enseña con `--json`. Lo que no se sabe va en null."""
+    si_no = {"yes": True, "no": False}
+    return {
+        "objetos": _TIPOS[claves["objetos"]],
+        "prefijo": si_no.get(claves.get("prefijo")),
+        "plugin": si_no.get(claves["plugin"]),
+    }
+
+
+def _prefijo(s: Sitio) -> str:
+    """El prefijo de Redis que pone wie: lleva la ruta del sitio para que dos WordPress
+    con el mismo dominio no compartan claves."""
+    huella = hashlib.sha256(s.remoto.root.encode()).hexdigest()[:4]
+    return f"{s.dominio}-{huella}:"
+
+
+def _quitar_plugin(s: Sitio) -> bool:
+    """Desactiva redis-cache sin cargar plugins. True si se sabe que no queda activo."""
+    if _wp_bien(s, f"wpx plugin deactivate redis-cache {_WP_RAPIDO}"):
+        return True
+    try:  # también falla si no llegó a instalarse
+        return _mirar_redis(s)["plugin"] == "no"
+    except WieError:
+        return False
+
+
+def _se_pone_el_dropin(claves: dict[str, str]) -> bool:
+    """También si está activo sin prefijo: reponer solo wp-config.php devolvería el sitio
+    a unas claves viejas que no se pueden vaciar."""
+    return claves["objetos"] == "no" or claves.get("prefijo") != "yes"
+
+
+def _volver_atras(
+    s: Sitio, copia: undo.Copia, claves: dict[str, str], *, quitar: bool
+) -> tuple[bool, str]:
+    """Deshace `_activar`: quita la caché de objetos, si se pide, repone la copia y
+    desactiva el plugin si lo activó wie.
+
+    Dice si ha vuelto atrás del todo y qué ha quedado.
+    """
+    quitada = True
+    if quitar:  # antes de reponer: el prefijo sigue puesto y se vacía solo este sitio
+        _vaciar_sitio_en_redis(s)
+        quitada = _dropin(s, claves, _QUITAR_DROPIN_SCRIPT)
+    error = ""
+    try:
+        copia.restaurar()
+    except WieError as exc:
+        error = f"No pude dejar wp-config.php como estaba: {exc} Usa `wie undo`."
+    # Si el drop-in estaba en la copia, reponerla ya lo ha quitado.
+    repuesto = not error and any(e["ruta"] == claves.get("dropin") for e in copia.elementos)
+    if error:
+        completo, quedo = False, _session()._sanear(error)
+    elif repuesto or (quitar and quitada):
+        completo = True
+        quedo = "He desactivado la caché de objetos y he dejado wp-config.php como estaba."
+    elif not quitada:
+        completo = False
+        quedo = (
+            "He dejado wp-config.php como estaba, pero no pude quitar object-cache.php: "
+            "bórralo en el servidor."
+        )
+    else:
+        completo, quedo = True, "He dejado wp-config.php como estaba."
+    # Con el drop-in ya quitado.
+    if claves["plugin"] != "yes" and not _quitar_plugin(s):
+        completo = False
+        quedo += " No pude desactivar el plugin redis-cache, que activé yo: hazlo desde WordPress."
+    return completo, quedo
+
+
+def _activar(s: Sitio, claves: dict[str, str]) -> undo.Copia:
+    """Copia, cambia y prueba con datos reales. Si algo falla, lo deja como estaba."""
+    nuevo = _se_pone_el_dropin(claves)
+    copia = undo.Copia.crear(s, "cache redis-enable")
+    copia.fichero(s.remoto.cfg)
+
+    opciones = f"--type=constant {_WP_RAPIDO}"
+    pasos = []  # (orden de WP-CLI, lo que sigue y no se repite en el mensaje)
+    if claves.get("prefijo") != "yes":
+        pasos.append(("config set WP_REDIS_PREFIX", f"{shlex.quote(_prefijo(s))} {opciones}"))
+    if claves.get("selectivo") != "yes":
+        pasos.append(("config set WP_REDIS_SELECTIVE_FLUSH", f"true --raw {opciones}"))
+    # Sin cargar plugins: que ninguno vacíe nada al instalarse este.
+    pasos.append(("plugin install redis-cache --activate", _WP_RAPIDO))
+
+    # El que está activo sin prefijo se quita antes de cambiar nada más.
+    if nuevo and claves["objetos"] == "redis":
+        if not _dropin(s, claves, _QUITAR_DROPIN_SCRIPT):
+            raise WieError(
+                "no he activado Redis: no pude quitar object-cache.php (revisa sus permisos). "
+                "No he cambiado nada."
+            )
+
+    probado = False
+    try:
+        # Se apunta que no lo había: así volver atrás lo quita a la vez que el prefijo.
+        if nuevo and "dropin" in claves:
+            copia.fichero(claves["dropin"])
+        for orden, resto in pasos:
+            # El motivo que da WordPress no se muestra: puede llevar el prefijo de Redis.
+            if _wp_redis(s, f"wpx {orden} {resto}").returncode != 0:
+                raise WieError(f"falló `wp {orden}`")
+        if nuevo:
+            if not _dropin(s, claves, _PONER_DROPIN_SCRIPT):
+                raise WieError("no pude copiar el object-cache.php del plugin")
+            _vaciar_sitio_en_redis(s)  # puede quedar algo de otra vez con este prefijo
+        probado = True
+        remoto = SimpleNamespace(run=lambda script: snapshot._wp(s, script))
+        estado_redis, detalle = _probar_redis(remoto)
+        if estado_redis != "persistente":
+            raise WieError(f"Redis no guarda datos entre procesos ({detalle})")
+    except (WieError, KeyboardInterrupt) as exc:
+        motivo = "lo has interrumpido" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        # Sin llegar a la prueba, una caché con su prefijo que ya estaba no se toca.
+        _, quedo = _volver_atras(s, copia, claves, quitar=nuevo or probado)
+        raise WieError(f"no he activado Redis: {motivo.rstrip('.')}. {quedo}") from None
+    copia.terminar()
+    return copia
+
+
+def _desactivar(s: Sitio, claves: dict[str, str]) -> tuple[undo.Copia, list[str]]:
+    """Vacía lo de este sitio, borra el drop-in y desactiva el plugin. Las constantes se quedan."""
+    copia = undo.Copia.crear(s, "cache redis-disable")
+    avisos: list[str] = []
+    if claves["objetos"] == "redis":
+        vaciada = _vaciar_sitio_en_redis(s) == "vaciada"
+        # Si sus claves no se pueden vaciar no se copia: `wie undo` lo repondría con
+        # datos antiguos.
+        if vaciada and "dropin" in claves:
+            copia.fichero(claves["dropin"])
+        if not _dropin(s, claves, _QUITAR_DROPIN_SCRIPT):
+            raise WieError(
+                "no pude quitar object-cache.php (revisa sus permisos): la caché de objetos "
+                "sigue activa."
+            )
+        if not copia.elementos:
+            motivo = (
+                "su carpeta está fuera de la raíz del sitio" if vaciada
+                else "no he podido vaciar antes las claves de este sitio"
+            )
+            avisos.append(
+                f"`wie undo` no repondrá la caché de objetos: {motivo}. Para volver a "
+                "activarla, `wie cache redis-enable`."
+            )
+    if not claves["plugin"]:  # no se sabía: sin el drop-in puede que WordPress ya cargue
+        try:
+            claves["plugin"] = _mirar_redis(s)["plugin"]
+        except WieError:
+            pass
+    if not claves["plugin"]:
+        avisos.append(
+            "No sé si el plugin redis-cache sigue activo (WordPress no carga): míralo desde "
+            "WordPress."
+        )
+    elif claves["plugin"] == "yes" and not _quitar_plugin(s):
+        avisos.append("El plugin redis-cache sigue activo: desactívalo desde WordPress.")
+    copia.terminar()
+    return copia, avisos
+
+
+def _reactivar(s: Sitio, copia: undo.Copia, claves: dict[str, str]) -> tuple[bool, str]:
+    """Deshace `_desactivar`. Dice si ha vuelto atrás del todo y qué ha quedado."""
+    fallos = []
+    hecho = "He dejado Redis como estaba."
+    activar = f"wpx plugin activate redis-cache {_WP_RAPIDO}"
+    if claves["plugin"] == "yes" and not _wp_bien(s, activar):
+        fallos.append("No pude activar el plugin redis-cache: actívalo desde WordPress.")
+    if claves["objetos"] == "redis":
+        if copia.elementos:
+            try:
+                copia.restaurar()
+            except WieError as exc:
+                fallos.append(_session()._sanear(
+                    f"No pude reponer object-cache.php: {exc} Usa `wie undo`."
+                ))
+        else:
+            # Sin copia se pone el del plugin. Sin prefijo, sus claves viejas no se pueden
+            # vaciar: con uno propio, puesto antes, no se leen.
+            prefijo = claves.get("prefijo")
+            listo = prefijo == "yes"
+            if prefijo == "no":
+                listo = _wp_bien(
+                    s, f"wpx config set WP_REDIS_PREFIX {shlex.quote(_prefijo(s))} "
+                    f"--type=constant {_WP_RAPIDO}",
+                )
+                hecho = (
+                    "He vuelto a activar la caché de objetos, con el prefijo "
+                    f"«{_prefijo(s)}» en wp-config.php para no servir datos viejos."
+                )
+            if not prefijo:  # no se sabe: ni se pisa ni se activa a ciegas
+                fallos.append(
+                    "No sé si Redis tenía prefijo (WordPress no cargaba), así que no vuelvo a "
+                    "activar la caché de objetos: usa `wie cache redis-enable`."
+                )
+            elif not (listo and _dropin(s, claves, _PONER_DROPIN_SCRIPT)):
+                fallos.append(
+                    "No pude volver a activar la caché de objetos: usa `wie cache redis-enable`."
+                )
+    return (False, " ".join(fallos)) if fallos else (True, hecho)
+
+
+def _tras_cambiar(
+    s: Sitio, comando: str, hecho: str, antes: snapshot.Foto, volver, avisos: list[str]
+) -> None:
+    """Vacía las cachés, compara la web y, si ha empeorado, ofrece volver atrás."""
+    _session().anotar(s, comando, hecho)
+    resultado = vaciar(s)
+    _mostrar_vaciado(resultado)
+    peor = snapshot.comparar(antes, snapshot.tomar(s, [p.url for p in antes.paginas]))
+    for frase in peor:
+        _aviso_echo(f"Ha empeorado: {frase}")
+    if peor and _si("¿Volver atrás? [s/n]", default="s"):
+        completo, quedo = volver()
+        _aviso_echo(quedo)
+        _mostrar_vaciado(vaciar(s))  # puede haber guardado páginas rotas
+        if not completo:
+            _error_echo("Error: no he podido volver atrás del todo: revisa el sitio.")
+            raise typer.Exit(code=1)
+        _session().anotar(s, comando, "vuelto atrás porque la web empeoró")
+        raise typer.Exit(code=2)
+    if not peor:
+        _exito_echo("La web no ha empeorado.")
+    if peor or avisos or resultado["avisos"]:
+        raise typer.Exit(code=2)
+
+
+def _confirmar(pregunta: str) -> None:
+    if not _si(pregunta):
+        _aviso_echo("Cancelado. No se ha cambiado nada.")
+        raise typer.Exit(code=2)
+
+
 # Los argumentos repiten los de `wie backup`: no se importan de `salva`, que puede
 # estar a medio cargar cuando se lee este módulo.
 @cache_app.command("status")
@@ -540,14 +877,144 @@ def vaciar_command(
 
         resultado = vaciar(s, todo_el_servidor=whole_server)
         hecho, avisos, portada = resultado["hecho"], resultado["avisos"], resultado["portada"]
+        _mostrar_vaciado(resultado)
         if hecho:
-            _exito_echo("  ".join(f"✓ {nombre}" for nombre in hecho))
             _session().anotar(s, "cache flush", f"vaciadas: {', '.join(hecho)}")
-        for aviso in avisos:
-            _aviso_echo(aviso)
         if portada[:1] in ("2", "3"):
             _texto_echo(f"La portada responde {portada}.")
         if not hecho:
             _error_echo("Error: no se ha vaciado ninguna caché. Mira los avisos y vuelve a intentarlo.")
             raise typer.Exit(code=1)
         raise typer.Exit(code=2 if avisos else 0)
+
+
+@cache_app.command("redis-enable")
+def activar_redis_command(
+    servidor: str = typer.Argument(None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."),
+    sitio: str = typer.Argument(None, help="Dominio del sitio; si falta, se pregunta."),
+    identity: Path = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
+    port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
+    as_json: bool = typer.Option(False, "--json", help="Salida JSON; no cambia nada."),
+) -> None:
+    """Activa la caché de objetos en Redis, con confirmación y una prueba real."""
+    with _session().abrir_sitio(
+        servidor, sitio, identity, port,
+        comando="cache redis-enable", as_json=as_json, escribe=not as_json,
+    ) as s:
+        if s.permisos.get("redis") != "yes":
+            raise WieError(_SIN_REDIS)
+        claves = _mirar_redis(s)
+        _exigir_dropin_propio(claves)
+        if claves["carga"] != "yes":
+            raise WieError(
+                "WordPress no carga ni sin sus plugins: arréglalo antes de activar Redis. No he "
+                "cambiado nada."
+            )
+        nuevo = _se_pone_el_dropin(claves)
+        if nuevo and "dropin" not in claves:
+            raise WieError(
+                "la carpeta de contenido (WP_CONTENT_DIR) está fuera de la raíz del sitio: wie "
+                "no puede apuntar el object-cache.php en su copia, y `wie undo` dejaría Redis "
+                "activo sin su prefijo. No he cambiado nada."
+            )
+        if as_json:
+            _session().emitir("cache redis-enable", sitio=s.dominio, **_datos_redis(claves))
+            return
+        _texto_echo(f"Activar Redis en {finding.limpio(s.dominio)}:")
+        _texto_echo("  - guardar wp-config.php (`wie undo` lo repone)")
+        if claves.get("prefijo") != "yes":
+            _texto_echo(f"  - añadir en wp-config.php WP_REDIS_PREFIX «{_prefijo(s)}»")
+        if claves.get("selectivo") != "yes":
+            _texto_echo("  - añadir en wp-config.php WP_REDIS_SELECTIVE_FLUSH")
+        _texto_echo("  - instalar y activar el plugin redis-cache")
+        if nuevo:
+            _texto_echo("  - copiar su object-cache.php en la carpeta de contenido")
+        _texto_echo("  - probar la caché de objetos y vaciar las cachés de este sitio")
+        if claves["objetos"] == "redis" and nuevo:
+            _aviso_echo(
+                "La caché de objetos está activa sin prefijo: la quito y la vuelvo a poner con "
+                "el suyo. Si algo falla o se vuelve atrás, quedará desactivada."
+            )
+        elif claves["objetos"] == "redis":
+            _aviso_echo(
+                "La caché de objetos ya está activa: si la prueba falla, quedará desactivada."
+            )
+        _confirmar("¿Activar Redis? [s/n]")
+        antes = snapshot.tomar(s)
+        copia = _activar(s, claves)
+        _exito_echo("Redis activado: lo escrito en un proceso se lee desde otro.")
+        _tras_cambiar(
+            s, "cache redis-enable", "Redis activado", antes,
+            lambda: _volver_atras(s, copia, claves, quitar=False), [],
+        )
+
+
+@cache_app.command("redis-disable")
+def quitar_redis_command(
+    servidor: str = typer.Argument(None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."),
+    sitio: str = typer.Argument(None, help="Dominio del sitio; si falta, se pregunta."),
+    identity: Path = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
+    port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
+    as_json: bool = typer.Option(False, "--json", help="Salida JSON; no cambia nada."),
+) -> None:
+    """Quita la caché de objetos en Redis, con confirmación."""
+    with _session().abrir_sitio(
+        servidor, sitio, identity, port,
+        comando="cache redis-disable", as_json=as_json, escribe=not as_json,
+    ) as s:
+        claves = _mirar_redis(s)
+        _exigir_dropin_propio(claves)
+        if as_json:
+            _session().emitir("cache redis-disable", sitio=s.dominio, **_datos_redis(claves))
+            return
+        carga = claves["carga"] == "yes"
+        if claves["objetos"] == "no" and claves["plugin"] != "yes":
+            _aviso_echo(
+                "Redis no está activado en este sitio: no hay nada que quitar." if carga
+                else "WordPress no carga: no veo object-cache.php de Redis y no sé si el plugin "
+                "redis-cache está activo. No he cambiado nada."
+            )
+            raise typer.Exit(code=2)
+        _texto_echo(f"Quitar Redis de {finding.limpio(s.dominio)}:")
+        if claves["objetos"] == "redis":
+            _texto_echo("  - vaciar las claves de este sitio en Redis y borrar object-cache.php")
+        if claves["plugin"] == "yes":
+            _texto_echo("  - desactivar el plugin redis-cache")
+        elif not claves["plugin"]:
+            _texto_echo("  - desactivar el plugin redis-cache, si está activo y WordPress carga")
+        _texto_echo("  - vaciar las cachés de este sitio")
+        _secundario_echo("Las constantes de wp-config.php no se borran.")
+        if not carga:
+            _aviso_echo(
+                "WordPress no carga: no sé si Redis tiene prefijo ni si el plugin redis-cache "
+                "está activo."
+            )
+        if claves["objetos"] == "redis":
+            sin_copia = ""
+            if not carga:
+                sin_copia = "Si no puedo vaciar las claves de este sitio, "
+            elif claves.get("prefijo") != "yes":
+                sin_copia = "Redis no tiene prefijo y no puedo vaciar las claves de este sitio: "
+            elif "dropin" not in claves:
+                sin_copia = "La carpeta de contenido está fuera de la raíz del sitio: "
+            if sin_copia:
+                _aviso_echo(
+                    f"{sin_copia}`wie undo` no repondrá la caché de objetos. Para volver a "
+                    "activarla, `wie cache redis-enable`."
+                )
+        if claves["plugin"] != "no":
+            nada = " (aquí no habrá nada que deshacer)" if claves["objetos"] == "no" else ""
+            _secundario_echo(f"`wie undo` no vuelve a activar el plugin redis-cache{nada}.")
+        _confirmar("¿Quitar Redis? [s/n]")
+        antes = snapshot.tomar(s)
+        copia, avisos = _desactivar(s, claves)
+        for aviso in avisos:
+            _aviso_echo(aviso)
+        if claves["objetos"] == "redis":
+            _exito_echo("Caché de objetos quitada de este sitio.")
+        elif not avisos:
+            _exito_echo("Plugin redis-cache desactivado.")
+        _tras_cambiar(
+            s, "cache redis-disable", "Redis quitado", antes,
+            lambda: _reactivar(s, copia, claves), avisos,
+        )

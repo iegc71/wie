@@ -21,10 +21,11 @@ Comandos que ya funcionan:
 | `wie export <servidor>` | Descubre por SSH los WordPress de un servidor, eliges uno y descarga su respaldo en un zip con el nombre del sitio. |
 | `wie backup <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
 | `wie import <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
+| `wie cache <orden> <servidor>` | Ve y vacía las cachés de un solo sitio, y activa o quita su caché de objetos en Redis. |
 
 Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): revisar un
-sitio, vaciar sus cachés, actualizarlo, limpiar la base de datos, SSL, PHP,
-rescate, ficheros, copia en Local, salvas externas e informe.
+sitio, actualizarlo, limpiar la base de datos, SSL, PHP, rescate, ficheros,
+copia en Local, salvas externas e informe.
 
 Los comandos se llaman en inglés. Los nombres anteriores (`exportar`,
 `importar`, `como-migrar`, `salva` y sus órdenes, y las opciones `--dominio`,
@@ -172,6 +173,7 @@ uv tool uninstall wie            # desinstalar
 | `wie export` | Acceso SSH. WP-CLI es opcional (hay vía nativa con `mysqldump`). |
 | `wie import` | Acceso SSH, WordPress limpio, WP-CLI, `tar` y `gzip`. |
 | `wie backup` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
+| `wie cache` | Acceso SSH y WP-CLI. Para las páginas de nginx, root o `sudo` sin contraseña; para `redis-enable`, Redis. |
 
 ### Para desarrollar
 
@@ -283,8 +285,9 @@ Flujo:
    datos y ajusta el prefijo. Si el dominio es distinto al del respaldo,
    corrige las URL. Las credenciales del `wp-config.php` del VPS no se tocan.
 5. **Cachés y Redis.** Vacía la caché de objetos, los transients, la caché de
-   Divi y las de WordOps. Prueba Redis con datos reales: escribe en un proceso
-   y lee en otro. Si un `object-cache.php` o `advanced-cache.php` del hosting
+   Divi y las páginas que nginx y Redis guardan de ese sitio, sin tocar las de
+   otros. Prueba Redis con datos reales: escribe en un proceso y lee en otro.
+   Si un `object-cache.php` o `advanced-cache.php` del hosting
    antiguo impide cargar WordPress, ofrece desactivarlo.
 6. **Validación y DNS.** Pide la portada a la IP del VPS sin depender del DNS
    y comprueba a dónde apunta el dominio. Si no apunta al VPS, explica qué
@@ -337,6 +340,47 @@ MariaDB o MySQL con acceso de root por socket y systemd.
 > pierdes el servidor o alguien entra como root. Las aplicaciones en Docker no
 > se salvan.
 
+## `wie cache`
+
+Cachés de **un** sitio: nada de lo que hace toca las de otros sitios del
+servidor, salvo que pidas `--whole-server`.
+
+```bash
+wie cache status usuario@IP ejemplo.com         # qué capas tiene; solo lectura
+wie cache flush usuario@IP ejemplo.com          # vaciarlas
+wie cache flush usuario@IP ejemplo.com --whole-server   # `wo clean --all`: TODOS los sitios
+wie cache redis-enable usuario@IP ejemplo.com   # activar la caché de objetos en Redis
+wie cache redis-disable usuario@IP ejemplo.com  # quitarla
+```
+
+Si ya abriste el sitio antes, basta el dominio: `wie cache flush ejemplo.com`.
+Los comandos que cambian algo enseñan un resumen y preguntan `[s/n]`; con
+`--json` no cambian nada.
+
+- **`flush`** vacía las cachés de plugins y maquetadores, Divi, los transients,
+  la caché de objetos y las páginas de nginx y Redis de ese dominio. Si Redis
+  no tiene un prefijo propio (`WP_REDIS_PREFIX`), no lo vacía y lo avisa.
+- **`redis-enable`** necesita Redis en el servidor (con WordOps,
+  `sudo wo stack install --redis`). Guarda `wp-config.php`, añade el prefijo y
+  el vaciado selectivo si faltan (el prefijo, `dominio-xxxx:`, es distinto en
+  cada instalación; uno que ya exista no se toca), instala el plugin Redis Object Cache, copia su
+  `object-cache.php` y prueba con datos reales: escribe en un proceso y lee en
+  otro. Si la prueba falla, desactiva Redis, deja `wp-config.php` como estaba,
+  desactiva el plugin si lo activó `wie` y sale con código 1. No cambia nada si hay un `object-cache.php` de otro plugin,
+  o si no lo hay y la carpeta de contenido está fuera de la raíz del sitio.
+- **`redis-disable`** vacía las claves de este sitio, borra `object-cache.php` y
+  desactiva el plugin. No borra las constantes de `wp-config.php`.
+
+`wie` no usa `wp redis enable` ni `wp redis disable`: vacían el Redis de todos
+los sitios del servidor.
+
+Los dos últimos comparan la web antes y después: si ha empeorado, ofrecen
+volver atrás. Luego, `wie undo` repone los ficheros, pero no activa ni
+desactiva el plugin; si al quitar Redis solo estaba activo el plugin, no hay
+nada que deshacer. Tampoco repone `object-cache.php` si al quitarlo no se
+pudieron vaciar las claves del sitio (por ejemplo, sin prefijo): serviría datos
+antiguos, así que hay que usar `redis-enable`.
+
 ## Colores y códigos de salida
 
 Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
@@ -357,9 +401,9 @@ Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
 
 ## Principios
 
-- **Solo lectura** por defecto. Solo escriben `wie import` (en el VPS de
-  destino) y `wie backup` (en tu VPS), siempre tras tu confirmación. Nunca se
-  escribe en el sitio origen.
+- **Solo lectura** por defecto. Escriben `wie import` (en el VPS de destino),
+  `wie backup`, `wie cache` y `wie undo` (en tu VPS), siempre tras tu
+  confirmación. Nunca se escribe en el sitio origen.
 - Nada se borra sin respaldo: `wie import` y `wie backup restore` guardan
   antes el estado actual. «Limpiar» consiste en no copiar algo al sitio
   reconstruido.

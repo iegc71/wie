@@ -1106,6 +1106,17 @@ def test_al_fallar_redis_no_se_muestra_el_error_de_wordpress(capsys):
     assert "CLAVE-SECRETA" not in salida.out + salida.err
 
 
+def test_al_importar_sin_dropin_se_recomienda_activarlo_con_wie(capsys):
+    """`wp redis enable` vacía el Redis de todos los sitios del servidor."""
+    remoto = _remoto_de_caches()
+    remoto.reglas.insert(0, ("wp_cache_set", 0, "NO"))
+    assert im._caches_y_redis(remoto, _plan())["redis"] == "no_usa"
+    salida = capsys.readouterr()
+    todo = salida.out + salida.err
+    assert "wie cache redis-enable u@vps destino.com" in todo
+    assert "redis enable`" not in todo.replace("redis-enable", "") and "plugin install" not in todo
+
+
 @pytest.mark.parametrize("posts, limpio", [(3, True), (4, False)])
 def test_el_json_del_plan_dice_si_el_vps_esta_limpio(posts, limpio):
     respaldo = im.Respaldo(
