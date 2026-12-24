@@ -515,6 +515,27 @@ def test_un_destino_que_solo_redirige_no_sustituye_lo_que_se_veia(destino):
     assert "/wp-login.php responde 500 (antes 200)" in snapshot.comparar(antes, despues)
 
 
+def test_dos_paginas_que_solo_se_distinguen_en_la_consulta_no_se_confunden():
+    s = sitio_falso(
+        [("post list", 0, "http://ejemplo.com/?p=1\nhttp://ejemplo.com/?p=2\n"), CARGA_BIEN]
+    )
+
+    def campos(url):
+        base = sin_azar(url)
+        if base.startswith("http://"):
+            codigo = "302" if base.endswith("?p=2") else "301"
+            destino = base.replace("http://", "https://")
+            return {"codigo": codigo, "bytes_": "5", "destino": destino}
+        return {"codigo": {"?p=1": "200", "?p=2": "203"}.get(base[-4:], "200")}
+
+    responder(s, "http://ejemplo.com", campos)
+    paginas = snapshot.tomar(s).paginas
+    assert [(p.url, p.codigo) for p in paginas if "p=" in p.url] == [
+        ("https://ejemplo.com/?p=1", "200"),
+        ("https://ejemplo.com/?p=2", "203"),
+    ]
+
+
 def test_lo_que_aqui_daba_200_no_se_cambia_por_lo_que_llega_por_dns():
     s = sitio_falso([CARGA_BIEN])
 
@@ -914,3 +935,142 @@ def test_el_script_sigue_la_redireccion_de_la_portada(monkeypatch, tmp_path, web
         "/destino responde 500 (antes 200)",
         "/destino ha quedado casi vacía",
     ]
+
+
+# Límite por orden: un plugin en bucle no puede dejar la foto esperando
+
+
+def _raise(*args, **kwargs):
+    raise im._ImportarError("el VPS tardó demasiado en responder.")
+
+
+def apuntar_limites(s):
+    """Cada orden con el `timeout` local con el que se ha pedido."""
+    limites, falso = [], s.remoto.run
+
+    def run(script, *, entrada=None, timeout=None, **kwargs):
+        limites.append((script, timeout))
+        return falso(script, entrada=entrada, timeout=timeout, **kwargs)
+
+    s.remoto.run = run
+    return limites
+
+
+@pytest.mark.parametrize("paginas, segundos", [(1, 75), (2, 135), (20, 300)])
+def test_la_de_curl_tiene_un_limite_segun_las_paginas_y_con_tope(paginas, segundos):
+    s = sitio_falso([CARGA_BIEN])
+    contestar(s)
+    limites = apuntar_limites(s)
+    snapshot.tomar(s, [f"https://ejemplo.com/{i}" for i in range(paginas)])
+    [(script, local)] = [x for x in limites if FOTO in x[0]]
+    assert f"timeout -k 5 {segundos} sh -c" in script and "command -v timeout" in script
+    assert local > segundos  # antes corta el del servidor, que no deja el proceso vivo
+
+
+def test_las_de_wp_cli_tienen_60_segundos():
+    s = sitio_falso([CARGA_BIEN])
+    contestar(s)
+    limites = apuntar_limites(s)
+    snapshot.tomar(s)
+    de_wp = [x for x in limites if FOTO not in x[0]]
+    assert len(de_wp) == 3  # post list, WooCommerce y la carga
+    for script, local in de_wp:
+        assert 'wpx() { timeout -k 5 60 "$WPBIN"' in script and "command -v timeout" in script
+        assert 60 < local <= 90
+
+
+def agotar(s, patron, como):
+    """La orden con `patron` se agota: en el servidor (código de `timeout`) o aquí."""
+    s.remoto.reglas.insert(0, (patron, 124, "") if como == "servidor" else (patron, 0, _raise))
+
+
+def veces(s, patron):
+    return len([script for script, _ in s.remoto.llamadas if patron in script])
+
+
+@pytest.mark.parametrize("como", ["servidor", "local"])
+@pytest.mark.parametrize("patron", ["post list", WOO, FOTO])
+def test_la_foto_de_antes_agotada_es_un_error_sin_repetir(patron, como):
+    s = sitio_falso([CARGA_BIEN])
+    contestar(s)
+    agotar(s, patron, como)
+    with pytest.raises(im._ImportarError, match="no pude terminar la foto"):
+        snapshot.tomar(s)
+    assert veces(s, patron) == 1  # repetir sería esperar otra vez
+
+
+@pytest.mark.parametrize("como", ["servidor", "local"])
+def test_la_foto_de_despues_agotada_no_lanza(como):
+    s = sitio_falso([CARGA_BIEN])
+    agotar(s, FOTO, como)
+    despues = snapshot.tomar(s, URLS)
+    assert [p.codigo for p in despues.paginas] == ["000", "000"]
+    assert veces(s, FOTO) == 1
+
+
+@pytest.mark.parametrize("como", ["servidor", "local"])
+@pytest.mark.parametrize("urls", [None, URLS])
+def test_la_carga_agotada_es_un_motivo_de_fallo(urls, como):
+    s = sitio_falso([])
+    contestar(s)
+    agotar(s, CARGA, como)
+    assert "tardó" in snapshot.tomar(s, urls).carga
+
+
+def test_solo_la_foto_de_antes_dice_que_esta_mirando(capsys):
+    s = sitio_falso([CARGA_BIEN])
+    contestar(s)
+    antes = snapshot.tomar(s)
+    salida = capsys.readouterr()
+    assert "Mirando cómo está la web…" in salida.err and salida.out == ""
+    snapshot.tomar(s, [p.url for p in antes.paginas])
+    assert capsys.readouterr().err == ""
+
+
+# La portada después de un cambio
+
+
+@pytest.mark.parametrize("despues, motivo", [
+    (foto(pagina()), ""),
+    (foto(pagina(codigo="500")), "/ responde 500"),
+    (foto(pagina(codigo="301")), "/ responde 301"),
+    (foto(pagina(error="Fatal error")), '/ muestra "Fatal error"'),
+    (foto(pagina(bytes_=5)), "vacía"),
+    (foto(pagina(via="dns")), "DNS"),
+    (foto(pagina("/otra")), "no ha contestado"),
+    (foto(), "no se han podido mirar"),
+])
+def test_como_se_ve_la_portada_despues(despues, motivo):
+    visto = snapshot.mal_portada(foto(pagina()), despues)
+    assert (motivo in visto) if motivo else visto == ""
+
+
+def test_la_portada_que_redirige_se_mira_donde_se_veia():
+    s = sitio_falso([CARGA_BIEN])
+
+    def campos(url):
+        if url.startswith("https://ejemplo.com/?"):
+            return redirige("https://ejemplo.com/es/")
+        return {}
+
+    responder(s, "https://ejemplo.com", campos)
+    antes = snapshot.tomar(s)
+    assert antes.portada == "https://ejemplo.com/es/"
+    urls = [p.url for p in antes.paginas]
+    assert snapshot.mal_portada(antes, snapshot.tomar(s, urls)) == ""
+
+
+@con_sh
+def test_el_script_de_la_foto_funciona_bajo_timeout(tmp_path, monkeypatch):
+    """Con un `timeout` de mentira: las URL llegan por stdin al `sh` de dentro."""
+    falso = tmp_path / "timeout"
+    registro = tmp_path / "limite"
+    falso.write_text(f'#!/bin/sh\necho "$1 $2 $3" > "{registro}"\nshift 3\nexec "$@"\n')
+    falso.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    r = subprocess.run(
+        ["sh", "-c", snapshot._con_limite(snapshot._FOTO_SCRIPT, 75)],
+        input=b"http://127.0.0.1:1/a\n", capture_output=True, check=True,
+    )
+    assert registro.read_text() == "-k 5 75\n"
+    assert r.stdout.startswith(b"WIE\turl\t000\t") and b"http://127.0.0.1:1/a\n" in r.stdout

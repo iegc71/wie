@@ -7,12 +7,15 @@ puede estar hackeado: solo se piden las de su `home`, por http o https.
 from __future__ import annotations
 
 import secrets
-from dataclasses import dataclass
+import shlex
+import subprocess
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
-from wie.cli import _aviso_echo
+from wie.cli import _aviso_echo, _secundario_echo
 from wie import finding  # el módulo: puede estar aún a medio importar
 from wie.importar import _detalle
 from wie.importar import _ImportarError as WieError  # una sola clase de error
@@ -21,6 +24,13 @@ if TYPE_CHECKING:
     from wie.session import Sitio
 
 _PUERTOS = {"http": 80, "https": 443}
+# Ninguna orden de la foto espera para siempre: un plugin en bucle no contesta nunca.
+_LIMITE_WP = 60  # segundos por orden de WP-CLI
+_MAX_TIME = 30  # el `--max-time` de curl; cada página admite dos intentos
+_TOPE_FOTO = 300  # todas las páginas juntas, como mucho
+_MARGEN = 15  # lo que se espera aquí de más, para que corte antes el servidor
+_AGOTADO = (124, 137)  # códigos de `timeout`: con TERM y con KILL
+_VACIA = 100  # bytes: ninguna portada de verdad es tan corta
 # `curl` trataría `[]` y `{}` como patrones y pediría muchas URL de una.
 _PROHIBIDOS = frozenset(" \\[]{}")
 
@@ -71,6 +81,30 @@ class Pagina:
 class Foto:
     paginas: list[Pagina]
     carga: str  # '' o el motivo del fallo
+    portada: str = ""  # en la de antes, la URL donde se veía la portada; vacía: en ninguna
+
+
+def _con_limite(script: str, segundos: int) -> str:
+    """`script` bajo `timeout`, si el servidor lo tiene: que no quede vivo. Su stdin le llega."""
+    return (
+        f"S={shlex.quote(script)}\n"
+        f'if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 {segundos} sh -c "$S"; fi\n'
+        'eval "$S"\n'  # sin `timeout`, en esta misma shell
+    )
+
+
+def _wp(s: Sitio, orden: str, *, entrada: bytes | None = None):
+    """Una orden de WP-CLI con límite, en el servidor y aquí. Si se agota: `WieError`."""
+    # `wpx` es una función de la cabecera: `timeout` tiene que ir dentro.
+    limitada = (
+        "if command -v timeout >/dev/null 2>&1; then\n"
+        f'  wpx() {{ timeout -k 5 {_LIMITE_WP} "$WPBIN" --path="$R" $ALLOWROOT "$@"; }}\n'
+        "fi\n" + orden
+    )
+    r = s.remoto.run(limitada, entrada=entrada, timeout=_LIMITE_WP + _MARGEN)
+    if r.returncode in _AGOTADO:
+        raise WieError(f"tardó más de {_LIMITE_WP} s en el servidor.")
+    return r
 
 
 def _sin_azar(url: str) -> str:
@@ -122,18 +156,29 @@ def _admitidas(s: Sitio, urls: list) -> list[str]:
 def direcciones(s: Sitio) -> list[str]:
     """Portada, acceso, REST, tres páginas publicadas y las de compra.
 
-    Si WordPress no carga, quedan las tres primeras.
+    Si WordPress no carga, quedan las tres primeras. Si no contesta a tiempo,
+    lanza `WieError`: no se sabe qué páginas hay.
     """
     casa = _casa(s)
     urls = [f"{casa}/", f"{casa}/wp-login.php", f"{casa}/index.php?rest_route=/"]
-    r = s.remoto.run(
-        "wpx post list --post_type=page,post --post_status=publish --posts_per_page=3 --field=url"
-    )
+    tarde = False
+
+    def run(orden: str, *, entrada: bytes | None = None):
+        nonlocal tarde
+        try:
+            return _wp(s, orden, entrada=entrada)
+        except WieError:
+            tarde = True
+            raise
+
+    r = run("wpx post list --post_type=page,post --post_status=publish --posts_per_page=3 --field=url")
     if r.returncode == 0:  # los plugins pueden imprimir avisos: no son URL del sitio
         urls += _admitidas(s, [l.strip() for l in r.stdout.split("\n")])[:3]
     try:
-        compra = s.php(_WOOCOMMERCE_PHP, plugins=True)
+        compra = replace(s, remoto=SimpleNamespace(run=run)).php(_WOOCOMMERCE_PHP, plugins=True)
     except WieError:
+        if tarde:
+            raise
         compra = None
     if isinstance(compra, list):
         urls += compra[:2]
@@ -162,15 +207,22 @@ def _leer(salida: str, pedidas: dict[str, str]) -> dict[str, tuple[Pagina, str]]
 def _pedir(s: Sitio, urls: list[str], *, antes: bool) -> dict[str, tuple[Pagina, str]]:
     """Por cada URL, en orden, su página y adónde redirige (vacío: a ningún sitio).
 
-    Si la foto no termina (la conexión se corta), se repite una vez. Si sigue
-    sin terminar, en la de antes es un error, porque sin ella no se sabría qué
-    ha empeorado; en la de después, lo que falta queda como sin respuesta.
+    Si la foto no termina (la conexión se corta), se repite una vez; si ha
+    agotado su límite, no, porque sería esperar otra vez. Si no termina, en la de
+    antes es un error, porque sin ella no se sabría qué ha empeorado; en la de
+    después, lo que falta queda como sin respuesta.
     """
     azar = secrets.token_hex(4)
     pedidas = {_con_azar(u, azar): u for u in _admitidas(s, urls)}
     entrada = "".join(f"{u}\n" for u in pedidas).encode()
+    limite = min(2 * _MAX_TIME * len(pedidas) + _MARGEN, _TOPE_FOTO)
     for _ in range(2):
-        r = s.remoto.run(_FOTO_SCRIPT, entrada=entrada)
+        try:
+            r = s.remoto.run(
+                _con_limite(_FOTO_SCRIPT, limite), entrada=entrada, timeout=limite + _MARGEN
+            )
+        except WieError as exc:  # agotado aquí: lo que hubiera salido se pierde
+            r = subprocess.CompletedProcess([], _AGOTADO[0], "", str(exc))
         if "WIE\tcurl\tno" in r.stdout.split("\n"):
             _aviso_echo(
                 "Aviso: el servidor no tiene curl, así que no miro las páginas: solo que "
@@ -180,7 +232,7 @@ def _pedir(s: Sitio, urls: list[str], *, antes: bool) -> dict[str, tuple[Pagina,
             return {}
         leidas = _leer(r.stdout, pedidas)
         terminada = r.returncode == 0 and len(leidas) == len(pedidas)
-        if terminada:
+        if terminada or r.returncode in _AGOTADO:
             break
     if not terminada and antes:
         r.stdout = ""  # lleva datos del sitio: no va en el mensaje
@@ -241,12 +293,20 @@ def _tras_redirigir(
     return None
 
 
-def _de_antes(s: Sitio) -> list[Pagina]:
-    """Las páginas de la foto de antes: se buscan donde de verdad se vea algo."""
-    pedidas = _pedir(s, direcciones(s), antes=True)
+def _de_antes(s: Sitio) -> tuple[list[Pagina], str]:
+    """Las páginas de la foto de antes, buscadas donde de verdad se vea algo, y la URL
+    donde se ve la portada (vacía: en ninguna)."""
+    try:
+        urls = direcciones(s)
+    except WieError as exc:
+        raise WieError(
+            f"no pude terminar la foto de la web: WordPress no contesta ({exc}) Puede que un "
+            "plugin se quede en bucle."
+        ) from exc
+    pedidas = _pedir(s, urls, antes=True)
     paginas = [pagina for pagina, _ in pedidas.values()]
     if not paginas:  # sin curl
-        return []
+        return [], ""
     # Si todo redirige (de http a https, p. ej.) no se vería nada detrás.
     if mudadas := _mudadas(s, paginas, pedidas[paginas[0].url][1]):
         nuevas = _pedir(s, mudadas, antes=True)
@@ -269,21 +329,51 @@ def _de_antes(s: Sitio) -> list[Pagina]:
         )
     elif vista.url not in {p.url for p in paginas}:
         paginas.append(vista)  # la portada se queda: también se compara
-    return paginas
+    return paginas, "" if vista is None else vista.url
 
 
 def tomar(s: Sitio, urls: list[str] | None = None) -> Foto:
     """Pide las páginas y comprueba que WordPress carga con sus plugins.
 
-    Sin `urls` es la foto de antes; para la de después son las de aquella.
+    Sin `urls` es la foto de antes; para la de después son las de aquella, y
+    nunca lanza.
     """
+    portada = ""
     if urls is None:
-        paginas = _de_antes(s)
+        _secundario_echo("Mirando cómo está la web…", err=True)
+        paginas, portada = _de_antes(s)
     else:
         paginas = [pagina for pagina, _ in _pedir(s, urls, antes=False).values()]
-    r = s.remoto.run("wpx eval 'echo \"WIE_CARGA_OK\";'")
+    try:
+        r = _wp(s, "wpx eval 'echo \"WIE_CARGA_OK\";'")
+    except WieError as exc:
+        return Foto(paginas, str(exc), portada)
     bien = r.returncode == 0 and "WIE_CARGA_OK" in r.stdout
-    return Foto(paginas, "" if bien else _detalle(r))
+    return Foto(paginas, "" if bien else _detalle(r), portada)
+
+
+def mal_portada(antes: Foto, despues: Foto) -> str:
+    """Por qué no se puede dar por buena la portada tras un cambio; '' si se ve bien."""
+    if not despues.paginas:
+        return "no se han podido mirar las páginas"
+    # Donde se veía antes; si no se veía en ningún sitio, la propia portada.
+    url = _sin_azar(antes.portada or antes.paginas[0].url)
+    vieja, nueva = (
+        next((p for p in foto.paginas if _sin_azar(p.url) == url), None)
+        for foto in (antes, despues)
+    )
+    ruta = _ruta(url)
+    if nueva is None:
+        return f"{ruta} no ha contestado"
+    if nueva.codigo[:1] != "2":
+        return f"{ruta} responde {finding.limpio(nueva.codigo)}"
+    if vieja is not None and not _se_ve(nueva, vieja):
+        return f"{ruta} solo contesta por DNS, quizá desde otro servidor"
+    if nueva.error:
+        return f'{ruta} muestra "{finding.limpio(nueva.error)}"'
+    if nueva.bytes < _VACIA:
+        return f"{ruta} responde {nueva.codigo} pero está vacía"
+    return ""
 
 
 def _ruta(url: str) -> str:

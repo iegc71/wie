@@ -18,10 +18,14 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from falsos import sitio_falso  # antes que wie.undo
+from test_session import _PERMISOS, _reglas as _reglas_de_abrir, _simular_ssh
 import wie.importar as im
+import wie.snapshot as snapshot
 import wie.undo as undo
+from wie.cli import app
 from wie.session import Sitio, WieError
 
 _FECHA = "20261223-210500"
@@ -87,7 +91,7 @@ def test_crear_solo_pregunta_el_uid_del_dueno():
     (lambda c: c.tablas(["wp_options"]), "db export"),
     (lambda c: c.fichero("wp-config.php"), 'cp -p "$F"'),
     (lambda c: c.fichero("/etc/nginx/x.conf", root=True), "cp -pP"),
-    (lambda c: c.mover("wp-content/uploads/x.php"), 'mv "$F" "$B/'),
+    (lambda c: c.mover("wp-content/uploads/x.php"), 'cp -pP "$F" "$B/'),
 ])
 def test_sin_una_vez_y_media_de_espacio_no_se_escribe(guardar, escritura):
     # La tabla ocupa 1024 KB y el resto de cosas 100: con 1 KB menos de 1,5 veces no cabe.
@@ -234,10 +238,12 @@ def test_fichero_de_root_va_al_almacen_de_root():
     elemento = copia.fichero("/etc/nginx/con espacio.conf", root=True)
     assert elemento == {"tipo": "fichero", "root": True, "id": 1}
     almacen = f"/var/backups/wie/ejemplo.com/{_FECHA}"
-    medir, crear, copiar, apuntar = [script for script, _ in raiz]
+    medir, crear, copiar, apuntar, confirmar = [script for script, _ in raiz]
     assert "F='/etc/nginx/con espacio.conf'\n" in medir and "F='/etc/nginx/con espacio.conf'\n" in copiar
     assert "umask 077" in crear and almacen in crear and f"A={almacen}\n" in copiar
-    assert _B not in medir + crear + copiar + apuntar  # root no escribe en la carpeta del sitio
+    # root no escribe en la carpeta del sitio
+    assert _B not in medir + crear + copiar + apuntar + confirmar
+    assert json.loads(raiz[-2][1])["elementos"][0]["pendiente"] is True
     assert json.loads(raiz[-1][1]) == {
         "version": 1, "sitio": "ejemplo.com", "copia": _B, "raiz": "/var/www/ejemplo.com/htdocs",
         "elementos": [{"id": 1, "ruta": "/etc/nginx/con espacio.conf",
@@ -271,19 +277,19 @@ def test_mover_apunta_antes_de_mover():
     s, copia = _copia()
     copia.mover("wp-content/uploads/x.php")
     scripts = _scripts(s)
-    assert _indice(scripts, "manifiesto.json.tmp") < _indice(scripts, 'mv "$F" "$B/1"')
+    assert _indice(scripts, "manifiesto.json.tmp") < _indice(scripts, 'cp -pP "$F" "$B/1')
 
 
 def test_si_no_se_puede_apuntar_no_se_mueve():
     s, copia = _copia(("manifiesto.json.tmp", 1, ""))
     with pytest.raises(WieError, match="apuntar"):
         copia.mover("wp-content/uploads/x.php")
-    assert not any('mv "$F"' in script for script in _scripts(s))
+    assert not any('cp -pP "$F"' in script or 'rm -f "$F"' in script for script in _scripts(s))
     assert copia.elementos == []
 
 
 def test_si_falla_mover_el_error_dice_donde_puede_estar():
-    s, copia = _copia(('mv "$F" "$B/', 255, ""))
+    s, copia = _copia(('cp -pP "$F" "$B/', 255, ""))
     with pytest.raises(WieError, match=f"{_B}/1"):
         copia.mover("wp-content/uploads/x.php")
 
@@ -442,8 +448,9 @@ def test_si_no_se_borra_la_parte_de_root_no_se_borra_la_otra():
     assert not any('rm -rf "$B"' in script for script in _scripts(s))
 
 
-def test_se_puede_cargar_el_primero():
-    subprocess.run([sys.executable, "-c", "import wie.undo"], check=True,
+@pytest.mark.parametrize("modulo", ["undo", "salva", "session", "sites", "snapshot"])
+def test_se_puede_cargar_el_primero(modulo):
+    subprocess.run([sys.executable, "-c", f"import wie.{modulo}"], check=True,
                    cwd=Path(__file__).parent.parent)
 
 
@@ -1295,7 +1302,7 @@ def test_sh_si_falla_la_copia_de_root_lo_anterior_se_puede_deshacer(casa, monkey
 
 
 @con_sh
-def test_sh_si_no_se_puede_apuntar_en_el_sitio_se_quita_del_almacen(casa):
+def test_sh_si_no_se_puede_apuntar_en_el_sitio_queda_pendiente_en_el_almacen(casa):
     copia = undo.Copia.crear(casa.s, "php")
     copia.carpeta("wp-content/plugins/mi plugin's")
     (casa.plugin / "a.php").write_text("nuevo")
@@ -1304,23 +1311,37 @@ def test_sh_si_no_se_puede_apuntar_en_el_sitio_se_quita_del_almacen(casa):
     estorbo.mkdir()
     with pytest.raises(WieError, match="apuntar"):
         copia.fichero(str(casa.casa / "x.conf"), root=True)
-    manifiesto = casa.almacen / "ejemplo.com" / _FECHA / "manifiesto.json"
-    assert json.loads(manifiesto.read_text())["elementos"] == []
+    # Un error de SSH no dice que no se escribiera: la entrada no se quita.
+    assert [e["pendiente"] for e in _almacenados(casa)] == [True]
     estorbo.rmdir()
     copia.restaurar()
     assert (casa.plugin / "a.php").read_text() == "viejo"
 
 
 @con_sh
+def test_sh_apunte_escrito_pero_con_error_deja_la_copia_util(casa, monkeypatch):
+    conf = casa.casa / "x.conf"
+    conf.write_text("antes")
+    copia = undo.Copia.crear(casa.s, "php")
+    escribir = copia._escribir_manifiesto
+
+    def escrito_pero_con_error():
+        escribir()
+        raise WieError("se cortó la conexión.")
+
+    monkeypatch.setattr(copia, "_escribir_manifiesto", escrito_pero_con_error)
+    with pytest.raises(WieError, match="se cortó"):
+        copia.fichero(str(conf), root=True)
+    [leida] = undo.Copia.listar(casa.s)
+    leida.restaurar()
+    assert conf.read_text() == "antes"
+
+
+@con_sh
 def test_sh_mover_a_medias_no_deja_una_copia_cortada(casa, monkeypatch):
     malo = casa.raiz / "wp-content/uploads/x.php"
     malo.write_text("entero")
-    casa.binario(
-        "mv",
-        '#!/bin/sh\ncase "$1" in */x.php) for d; do :; done; printf en > "$d"; exit 1 ;; esac\n'
-        'exec /bin/mv "$@"\n',
-    )
-    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+    _copiar_a_medias(casa, monkeypatch, "exit 1")
     copia = undo.Copia.crear(casa.s, "files")
     with pytest.raises(WieError, match="apartar"):
         copia.mover("wp-content/uploads/x.php")
@@ -1404,3 +1425,584 @@ def test_sh_un_wp_config_escribible_por_cualquiera_no_vuelve_asi(casa):
     cfg.chmod(0o666)
     copia = undo.Copia.crear(casa.s, "cache")
     assert copia.fichero(str(cfg))["modo"] == "664"
+
+
+# --- Cortes a mitad: la copia tiene que seguir sirviendo --------------------
+
+
+def _corte(*args, **kwargs):
+    raise KeyboardInterrupt
+
+
+def _almacenados(casa):
+    fichero = casa.almacen / "ejemplo.com" / _FECHA / "manifiesto.json"
+    return json.loads(fichero.read_text())["elementos"]
+
+
+@con_sh
+def test_sh_un_corte_antes_de_apuntar_en_el_sitio_no_inutiliza_la_copia(casa, monkeypatch):
+    conf = casa.casa / "x.conf"
+    conf.write_text("antes")
+    copia = undo.Copia.crear(casa.s, "php")
+    copia.carpeta("wp-content/plugins/mi plugin's")
+    (casa.plugin / "a.php").write_text("nuevo")
+    monkeypatch.setattr(copia, "_escribir_manifiesto", _corte)
+    with pytest.raises(KeyboardInterrupt):
+        copia.fichero(str(conf), root=True)
+    assert [e["pendiente"] for e in _almacenados(casa)] == [True]
+
+    [leida] = undo.Copia.listar(casa.s)
+    leida.restaurar()
+    assert (casa.plugin / "a.php").read_text() == "viejo" and conf.read_text() == "antes"
+
+
+@con_sh
+def test_sh_un_corte_antes_de_confirmar_deja_la_copia_entera(casa, monkeypatch):
+    conf = casa.casa / "x.conf"
+    conf.write_text("antes")
+    copia = undo.Copia.crear(casa.s, "php")
+    escribir = copia._escribir_en_root
+    veces = []
+    monkeypatch.setattr(
+        copia, "_escribir_en_root",
+        lambda elementos: veces.append(1) or (_corte() if len(veces) == 2 else escribir(elementos)),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        copia.fichero(str(conf), root=True)
+    assert [e["pendiente"] for e in _almacenados(casa)] == [True]
+
+    conf.write_text("después")
+    [leida] = undo.Copia.listar(casa.s)
+    leida.restaurar()  # el sitio la menciona: vale
+    assert conf.read_text() == "antes"
+
+
+@con_sh
+def test_sh_una_copia_de_root_terminada_queda_confirmada(casa):
+    _de_root(casa)
+    assert [e.get("pendiente", False) for e in _almacenados(casa)] == [False]
+
+
+def _nginx_parado(casa, monkeypatch):
+    casa.binario("nginx", "#!/bin/sh\nexit 0\n")
+    casa.binario("systemctl", "#!/bin/sh\necho 'nginx.service is not active' >&2\nexit 1\n")
+    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+
+
+@con_sh
+def test_sh_con_nginx_parado_se_repone_se_avisa_y_se_sigue(casa, monkeypatch, capsys):
+    _nginx_parado(casa, monkeypatch)
+    conf = casa.casa / "conf/nginx/wie-limites.conf"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("antes")
+    copia = undo.Copia.crear(casa.s, "php")
+    copia.carpeta("wp-content/plugins/mi plugin's")
+    copia.fichero(str(conf), root=True)
+    conf.write_text("después")
+    (casa.plugin / "a.php").write_text("nuevo")
+    copia.restaurar()
+    assert conf.read_text() == "antes" and (casa.plugin / "a.php").read_text() == "viejo"
+    assert copia.estado == "deshecha"
+    [aviso] = copia.avisos
+    assert "recargar nginx" in aviso and aviso in capsys.readouterr().err
+
+
+@con_sh
+@pytest.mark.parametrize("existia", [True, False])
+def test_sh_un_enlace_roto_se_aparta_y_no_se_escribe_a_traves(casa, existia):
+    fichero = casa.raiz / "f"
+    if existia:
+        fichero.write_text("antes")
+    copia = undo.Copia.crear(casa.s, "files")
+    copia.fichero("f")
+    fichero.unlink(missing_ok=True)
+    destino = casa.casa / "no existe"
+    fichero.symlink_to(destino)
+    vuelta = Path(copia.restaurar())
+    assert not destino.exists() and not fichero.is_symlink()
+    assert (fichero.read_text() == "antes") if existia else not fichero.exists()
+    assert os.readlink(vuelta / "sustituido/1") == str(destino)
+
+
+@con_sh
+def test_sh_si_no_se_puede_escribir_el_enlace_roto_vuelve_a_su_sitio(casa, monkeypatch):
+    fichero = casa.raiz / "f"
+    fichero.write_text("antes")
+    copia = undo.Copia.crear(casa.s, "files")
+    copia.fichero("f")
+    fichero.unlink()
+    fichero.symlink_to(casa.casa / "no existe")
+    _cp_tramposo(casa, monkeypatch, "exit 1")
+    with pytest.raises(WieError, match="restaurar el fichero"):
+        copia.restaurar()
+    assert fichero.is_symlink()
+
+
+def _copiar_a_medias(casa, monkeypatch, fin):
+    """`cp` y `mv` que, al sacar x.php de la web, escriben a medias y hacen `fin`."""
+    for nombre in ("cp", "mv"):
+        casa.binario(
+            nombre,
+            '#!/bin/sh\nfor o; do case $o in -*) ;; *) break ;; esac; done\n'
+            f'case "$o" in */x.php) for d; do :; done; printf en > "$d"; {fin} ;; esac\n'
+            f'exec /bin/{nombre} "$@"\n',
+        )
+    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+
+
+@con_sh
+def test_sh_mover_con_el_proceso_muerto_a_mitad_no_restaura_una_copia_cortada(casa, monkeypatch):
+    malo = casa.raiz / "wp-content/uploads/x.php"
+    malo.write_text("entero")
+    camino = os.environ["PATH"]
+    _copiar_a_medias(casa, monkeypatch, "kill -9 $PPID; exit 1")
+    copia = undo.Copia.crear(casa.s, "files")
+    with pytest.raises(WieError, match="apartar"):
+        copia.mover("wp-content/uploads/x.php")
+    monkeypatch.setenv("PATH", camino)
+    assert not (Path(copia.ruta) / "1").exists()
+    [leida] = undo.Copia.listar(casa.s)
+    leida.restaurar()
+    assert malo.read_text() == "entero"
+
+
+# --- El comando `wie undo` --------------------------------------------------
+
+_RAIZ = "/var/www/ejemplo.com/htdocs"
+_ALMACEN_DE = f"/var/backups/wie/ejemplo.com/{_FECHA}"
+_PLUGIN = {"tipo": "carpeta", "ruta": "wp-content/plugins/x", "copia": "1.tar.gz"}
+_TABLAS = {"tipo": "tablas", "tablas": ["wp_options", "wp_posts"], "copia": "2.sql.gz"}
+_DE_ROOT = {"tipo": "fichero", "root": True, "id": 3}
+_ESCRITURAS = (
+    "mkdir", "rm ", "mv ", "cp ", "cat ", "tar ", "chmod", "db export", "db import",
+    "cache flush", "config set", "eval-file", "systemctl", "FOTO",
+)
+
+
+def _manifiesto(*elementos, estado="hecha", comando="update"):
+    return {"version": 1, "comando": comando, "sitio": "ejemplo.com", "fecha": _FECHA,
+            "raiz": _RAIZ, "estado": estado, "elementos": list(elementos)}
+
+
+def _almacen_con(*entradas):
+    datos = {"version": 1, "sitio": "ejemplo.com", "copia": _B, "raiz": _RAIZ,
+             "elementos": list(entradas)}
+    return ("WIE\\talmacen", 0, f"WIE\talmacen\tsi\nWIE\tmanifiesto\t{json.dumps(datos)}\n")
+
+
+_NGINX = {"id": 3, "ruta": "/etc/nginx/x.conf", "real": "/etc/nginx/x.conf", "existia": True}
+
+
+def _foto(codigo="200", carga=""):
+    pagina = snapshot.Pagina("https://ejemplo.com/", codigo, 5000, False, "", "local")
+    return snapshot.Foto([pagina], carga)
+
+
+def _web(monkeypatch, *manifiestos, reglas=(), permisos=_PERMISOS, antes=None, despues=None):
+    """Un VPS falso con esas copias. La foto de la web se apunta como «FOTO»."""
+    salida = "".join(
+        f"WIE\t{_FECHA if not i else f'20261201-00000{i}'}\t12\t{json.dumps(m)}\n"
+        for i, m in enumerate(manifiestos)
+    )
+    remoto, _ = _simular_ssh(monkeypatch, [
+        *reglas,
+        *_reglas_de_abrir(permisos=permisos),
+        ('m="$d/manifiesto.json"', 0, salida),
+        *_reglas(("WIE\\tobjetos", 0, "WIE\tobjetos\tvaciada\n")),
+    ])
+    def tomar(s, urls=None):
+        foto = antes if urls is None else despues
+        s.remoto.run("echo FOTO antes" if urls is None else f"echo FOTO despues {' '.join(urls)}")
+        if isinstance(foto, BaseException):
+            raise foto
+        return foto or _foto()
+
+    monkeypatch.setattr(snapshot, "tomar", tomar)
+    return remoto
+
+
+def _undo(*args, entrada=""):
+    return CliRunner().invoke(app, ["undo", "u@vps", "ejemplo.com", *args], input=entrada)
+
+
+def _tras_listar(remoto):
+    scripts = [script for script, _ in remoto.llamadas]
+    return scripts[_indice(scripts, 'm="$d/manifiesto.json"') + 1:]
+
+
+def _no_escribe(remoto):
+    for script in _tras_listar(remoto):
+        assert not [orden for orden in _ESCRITURAS if orden in script], script
+
+
+def _historial():
+    ruta = Path.home() / ".wie" / "history.jsonl"
+    return [json.loads(l) for l in ruta.read_text().splitlines()] if ruta.exists() else []
+
+
+# Criterio 1
+
+
+def test_undo_con_tablas_avisa_de_lo_que_se_perdera_antes_de_preguntar(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS))
+    r = _undo(entrada="1\nn\n")
+    aviso = (
+        "Se perderá lo que se haya escrito en esas tablas desde el 23-12 a las 21:05: pedidos, "
+        f"comentarios y ajustes. Queda guardado en `{_B}/vuelta-…`, pero `wie` no lo repone solo."
+    )
+    assert aviso in r.output
+    assert r.output.index(aviso) < r.output.index("[s/n]")
+    resumen = r.output[r.output.index("Sitio: "):r.output.index("[s/n]")]
+    for dato in ("ejemplo.com", _RAIZ, "23-12-2026 21:05", "wie update", "wp-content/plugins/x",
+                 "wp_options, wp_posts", "WP_REDIS_PREFIX", "ejemplo.com:"):
+        assert dato in resumen
+    _no_escribe(remoto)
+
+
+def test_undo_sin_tablas_no_habla_de_perder_datos_ni_de_redis(monkeypatch):
+    _web(monkeypatch, _manifiesto(_PLUGIN))
+    r = _undo(entrada="1\nn\n")
+    assert "Se perderá" not in r.output and "WP_REDIS_PREFIX" not in r.output
+
+
+# Criterio 2
+
+
+def test_undo_si_se_contesta_n_no_se_escribe_nada(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS))
+    r = _undo(entrada="1\nn\n")
+    assert r.exit_code == 2 and "no se ha cambiado nada" in r.output
+    _no_escribe(remoto)
+    assert _historial() == []
+
+
+@pytest.mark.parametrize("entrada", ["\n", ""])
+def test_undo_sin_elegir_ninguna_se_cancela(monkeypatch, entrada):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN))
+    r = _undo(entrada=entrada)
+    assert r.exit_code == 2 and "[s/n]" not in r.output
+    _no_escribe(remoto)
+
+
+def test_undo_un_numero_que_no_vale_vuelve_a_preguntar(monkeypatch):
+    _web(monkeypatch, _manifiesto(_PLUGIN))
+    r = _undo(entrada="0\n2\nx\n1\nn\n")
+    assert r.exit_code == 2 and r.output.count("Número de la copia") == 4 and "[s/n]" in r.output
+
+
+def test_undo_json_solo_lista(monkeypatch):
+    remoto = _web(
+        monkeypatch,
+        _manifiesto(_PLUGIN, _DE_ROOT),
+        _manifiesto(_TABLAS, estado="deshecha"),
+        reglas=[_almacen_con(_NGINX)],
+    )
+    r = _undo("--json", entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    datos = json.loads(r.stdout)
+    assert (datos["command"], datos["sitio"]) == ("undo", "ejemplo.com")
+    primera = datos["copias"][0]
+    assert primera == {
+        "numero": 1, "fecha": _FECHA, "comando": "update", "estado": "hecha", "carpeta": _B,
+        "bytes": 12 * 1024, "error": None,
+        "elementos": [
+            {"tipo": "carpeta", "ruta": "wp-content/plugins/x"},
+            {"tipo": "fichero", "ruta": "/etc/nginx/x.conf", "existia": True, "root": True},
+        ],
+    }
+    assert "[s/n]" not in r.output and "Número" not in r.output
+    _no_escribe(remoto)
+
+
+def test_undo_json_con_delete_es_un_error_sin_conectar(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN))
+    r = _undo("--delete", "--json")
+    assert r.exit_code == 1 and remoto.llamadas == []
+    datos = json.loads(r.stdout)
+    assert datos["command"] == "undo" and "--delete" in datos["error"]
+
+
+# Criterio 3
+
+
+@pytest.mark.parametrize("argumentos", [(), ("--json",), ("--delete",)])
+def test_undo_sin_copias_lo_dice_y_sale_con_2(monkeypatch, argumentos):
+    remoto = _web(monkeypatch)
+    r = _undo(*argumentos)
+    assert r.exit_code == 2, r.output
+    if "--json" in argumentos:
+        assert json.loads(r.stdout) == {"command": "undo", "sitio": "ejemplo.com", "copias": []}
+    else:
+        assert "No hay copias" in r.output and "Número" not in r.output
+    _no_escribe(remoto)
+
+
+def test_undo_lista_las_copias(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "200")
+    _web(monkeypatch, _manifiesto(_PLUGIN, _DE_ROOT), reglas=[_almacen_con(_NGINX)])
+    r = _undo(entrada="\n")
+    for dato in ("23-12-2026 21:05", "update", "«wp-content/plugins/x»", "«/etc/nginx/x.conf»",
+                 "12.0 KB", "hecha"):
+        assert dato in r.output
+
+
+def test_undo_lo_que_viene_del_servidor_se_limpia(monkeypatch):
+    sucio = {"tipo": "carpeta", "ruta": "wp-content/\x1b[31m[bold]x", "copia": "1.tar.gz"}
+    _web(monkeypatch, _manifiesto(sucio, comando="\x1b]0;t\x07upd[/]"))
+    r = _undo(entrada="1\nn\n")
+    assert r.exit_code == 2 and "\x1b" not in r.output
+    assert "wp-content/[bold]x" in r.output and "upd[/]" in r.output
+    assert "\\u001b" not in _undo("--json").stdout
+
+
+# Restaurar
+
+
+def test_undo_restaura_toma_las_fotos_vacia_y_apunta(monkeypatch):
+    remoto = _web(
+        monkeypatch, _manifiesto(_PLUGIN, _TABLAS),
+        reglas=[("WIE\\tobjetos", 0, "WIE\tobjetos\tprefijo_nuevo\n")],
+    )
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    scripts = _tras_listar(remoto)
+    orden = [
+        _indice(scripts, "FOTO antes"),
+        _indice(scripts, "db import"),
+        _indice(scripts, "-xpzf"),
+        _indice(scripts, "WIE\\tobjetos"),
+        _indice(scripts, "FOTO despues https://ejemplo.com/"),
+    ]
+    assert orden == sorted(orden)
+    assert "PONER=yes\n" in scripts[orden[3]] and "D=ejemplo.com\n" in scripts[orden[3]]
+    assert f"{_B}/vuelta-{_FECHA}" in r.output
+    assert "Redis: añadido el prefijo ejemplo.com:" in r.output
+    [apunte] = _historial()
+    assert (apunte["sitio"], apunte["comando"]) == ("ejemplo.com", "undo")
+    assert _FECHA in apunte["resumen"] and "plugins/x" not in apunte["resumen"]
+
+
+def test_undo_sin_tablas_vacia_sin_poner_prefijo(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN))
+    assert _undo(entrada="1\ns\n").exit_code == 0
+    [vaciado] = [x for x in _tras_listar(remoto) if "WIE\\tobjetos" in x]
+    assert "PONER=no\n" in vaciado
+
+
+@pytest.mark.parametrize("estado, frase", [
+    ("ajena", "desde ese plugin"),
+    ("sin_prefijo", "wie cache redis-enable"),
+    ("fallo", "No pude vaciar"),
+])
+def test_undo_si_la_cache_de_objetos_no_se_vacia_se_dice(monkeypatch, estado, frase):
+    _web(monkeypatch, _manifiesto(_PLUGIN),
+         reglas=[("WIE\\tobjetos", 0, f"WIE\tobjetos\t{estado}\n")])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and frase in r.output
+
+
+def test_undo_lo_que_empeora_se_dice_y_sale_con_2(monkeypatch):
+    mal = snapshot.Foto(
+        [snapshot.Pagina("https://ejemplo.com/", "500", 10, False, "", "local")], ""
+    )
+    _web(monkeypatch, _manifiesto(_PLUGIN), despues=mal)
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "/ responde 500 (antes 200)" in r.output
+    assert f"{_B}/vuelta-{_FECHA}" in r.output
+    assert r.output.count("[s/n]") == 1  # no se ofrece deshacer el deshacer
+
+
+@pytest.mark.parametrize("fallo", ["antes", "despues"])
+def test_undo_una_foto_que_falla_no_impide_deshacer(monkeypatch, fallo):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), **{fallo: WieError("se cortó.")})
+    r = _undo(entrada="1\ns\n")
+    assert any("-xpzf" in x for x in _tras_listar(remoto))
+    assert "se cortó." in r.output and "Restaurada" in r.output
+    assert len(_historial()) == 1
+    assert r.exit_code == 2 and "La web no ha empeorado" not in r.output
+
+
+def test_undo_con_la_portada_bien_sale_con_0(monkeypatch):
+    _web(monkeypatch, _manifiesto(_PLUGIN))
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0 and "La web no ha empeorado" in r.output
+
+
+@pytest.mark.parametrize("foto, dicho", [
+    (("500",), "/ responde 500"),
+    ((), "no se han podido mirar"),  # sin curl
+])
+def test_undo_si_la_web_sigue_mal_no_lo_da_por_bueno(monkeypatch, foto, dicho):
+    mal = _foto(*foto) if foto else snapshot.Foto([], "")
+    _web(monkeypatch, _manifiesto(_PLUGIN), antes=mal, despues=mal)
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and dicho in r.output
+    assert "La web no ha empeorado" not in r.output
+
+
+@pytest.mark.parametrize("carga, codigo", [("", 0), ("código 255: Fatal error", 2)])
+def test_undo_con_la_web_ya_caida_se_sigue(monkeypatch, carga, codigo):
+    _web(monkeypatch, _manifiesto(_PLUGIN), antes=_foto("500", carga="código 255: Fatal error"),
+         despues=_foto(carga=carga))
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == codigo, r.output
+    assert "ya no cargaba antes" in r.output and "Restaurada" in r.output
+    assert ("sigue sin cargar" in r.output) is bool(carga)
+
+
+def test_undo_una_copia_sin_terminar_se_restaura_con_aviso(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, estado="en curso"))
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    assert "no terminó" in r.output and r.output.index("no terminó") < r.output.index("[s/n]")
+    assert any("-xpzf" in x for x in _tras_listar(remoto))
+
+
+def test_undo_una_copia_deshecha_no_se_restaura(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _DE_ROOT, estado="deshecha"),
+                  reglas=[_almacen_con(_NGINX)])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "[s/n]" not in r.output
+    assert "ya se restauró" in r.output
+    assert f"{_B}/vuelta-" in r.output and f"{_ALMACEN_DE}/vuelta-" in r.output
+    _no_escribe(remoto)
+
+
+def test_undo_si_no_se_lee_la_parte_de_root_no_se_restaura(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "200")
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _DE_ROOT), reglas=[("WIE\\talmacen", 1, "")])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 1 and "[s/n]" not in r.output
+    assert "no se puede leer" in r.output and "copia de root" in r.output
+    _no_escribe(remoto)
+    datos = json.loads(_undo("--json").stdout)
+    assert datos["copias"][0]["elementos"] == [] and "copia de root" in datos["copias"][0]["error"]
+
+
+def test_undo_los_ficheros_de_root_salen_del_almacen(monkeypatch):
+    _web(monkeypatch, _manifiesto(_DE_ROOT), reglas=[_almacen_con(_NGINX)])
+    r = _undo(entrada="1\nn\n")
+    resumen = r.output[r.output.index("Sitio: "):r.output.index("[s/n]")]
+    assert "/etc/nginx/x.conf" in resumen and f"{_ALMACEN_DE}/vuelta-…" in resumen
+    assert "recargará nginx" in resumen
+
+
+def test_undo_si_nginx_no_se_recarga_sale_con_2(monkeypatch):
+    _web(monkeypatch, _manifiesto(_DE_ROOT), reglas=[
+        _almacen_con(_NGINX), ("systemctl reload nginx", 0, "WIE\trecargar\tsi\n"),
+    ])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "Restaurada" in r.output and "recargar nginx" in r.output
+
+
+@pytest.mark.parametrize("fallo", [1, KeyboardInterrupt])
+def test_undo_a_medias_sale_con_1_y_dice_donde_esta_todo(monkeypatch, fallo):
+    def cortar():
+        raise KeyboardInterrupt
+
+    regla = ("-xpzf", 1, "") if fallo == 1 else ("-xpzf", 0, cortar)
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS), reglas=[regla])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 1, r.output
+    assert f"{_B}/vuelta-{_FECHA}" in r.output and f"la copia, en {_B}" in r.output
+    assert _historial() == []
+    if fallo is KeyboardInterrupt:
+        assert "puede seguir en el servidor" in r.output and "espera" in r.output
+
+
+@pytest.mark.parametrize("estado, dicho", [("vaciada", ""), ("fallo", "No pude vaciar")])
+def test_undo_a_medias_con_las_tablas_ya_importadas_vacia_la_cache(monkeypatch, estado, dicho):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS), reglas=[
+        ("-xpzf", 1, ""), ("WIE\\tobjetos", 0, f"WIE\tobjetos\t{estado}\n"),
+    ])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 1 and dicho in r.output
+    [vaciado] = [x for x in _tras_listar(remoto) if "WIE\\tobjetos" in x]
+    assert "PONER=yes\n" in vaciado
+
+
+def test_undo_si_importar_las_tablas_falla_tambien_vacia_la_cache(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_TABLAS), reglas=[("db import", 1, "")])
+    assert _undo(entrada="1\ns\n").exit_code == 1  # puede haber importado una parte
+    assert any("WIE\\tobjetos" in x for x in _tras_listar(remoto))
+
+
+def test_undo_a_medias_sin_haber_tocado_las_tablas_no_vacia_nada(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _TABLAS), reglas=[("db export", 3, "")])
+    assert _undo(entrada="1\ns\n").exit_code == 1
+    assert not any("WIE\\tobjetos" in x for x in _tras_listar(remoto))
+
+
+def test_undo_ctrl_c_en_la_foto_de_antes_la_salta_y_restaura(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), antes=KeyboardInterrupt())
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2, r.output  # restaurada, pero sin con qué comparar
+    assert "la salto y sigo" in r.output and "Restaurada" in r.output
+    assert any("-xpzf" in x for x in _tras_listar(remoto))
+
+
+def test_undo_un_segundo_ctrl_c_antes_de_restaurar_cancela(monkeypatch):
+    def cortar():
+        raise KeyboardInterrupt
+
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), antes=KeyboardInterrupt(),
+                  reglas=[('gzip -t "$B/$K"', 0, cortar)])
+    r = _undo(entrada="1\ns\n")
+    assert r.exit_code == 2 and "no se ha restaurado nada" in r.output
+    assert "la salto y sigo" in r.output
+    hechas = _tras_listar(remoto)
+    assert not any(o in x for x in hechas for o in ("-xpzf", "mkdir", "db import", "db export"))
+
+
+def test_undo_entrando_como_root_todo_lo_del_sitio_va_como_su_dueno(monkeypatch):
+    permisos = _PERMISOS.replace("WIE\tme\tdeploy", "WIE\tme\troot").replace(
+        "WIE\tsudo_owner\tyes", "WIE\tsudo_owner\tno"
+    )
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN), permisos=permisos)
+    assert _undo(entrada="1\ns\n").exit_code == 0
+    assert remoto.modo == "root"
+    ordenes = [x for x in _tras_listar(remoto) if "FOTO" in x or "WIE\\tobjetos" in x]
+    assert len(ordenes) == 3 and all(x.startswith("command -v runuser") for x in ordenes)
+
+
+# Borrar
+
+
+@pytest.mark.parametrize("estado", ["hecha", "deshecha"])
+def test_undo_delete_avisa_y_con_n_no_borra(monkeypatch, estado):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, estado=estado))
+    r = _undo("--delete", entrada="1\nn\n")
+    assert r.exit_code == 2, r.output
+    antes = r.output[:r.output.index("[s/n]")]
+    assert "no se puede deshacer" in antes and _B in antes
+    _no_escribe(remoto)
+
+
+def test_undo_delete_con_s_borra_y_apunta(monkeypatch):
+    remoto = _web(monkeypatch, _manifiesto(_PLUGIN, _DE_ROOT), reglas=[_almacen_con(_NGINX)])
+    r = _undo("--delete", entrada="1\ns\n")
+    assert r.exit_code == 0, r.output
+    assert _ALMACEN_DE in r.output[:r.output.index("[s/n]")]
+    assert any('rm -rf "$B"' in x for x in _tras_listar(remoto))
+    assert not any("FOTO" in x or "-xpzf" in x for x in _tras_listar(remoto))
+    [apunte] = _historial()
+    assert apunte["comando"] == "undo" and _FECHA in apunte["resumen"]
+
+
+def test_undo_sale_en_la_ayuda():
+    r = CliRunner().invoke(app, ["help"])
+    assert "wie undo" in r.output
+
+
+def test_como_root_la_foto_conserva_el_limite(monkeypatch):
+    s = sitio_falso(_reglas())
+    s.remoto.modo = "root"
+    limites, falso = [], s.remoto.run
+
+    def run(script, *, timeout=None, **kwargs):
+        limites.append((script, timeout))
+        return falso(script, timeout=timeout, **kwargs)
+
+    s.remoto.run = run
+    undo._del_dueno(s).remoto.run("echo hola", timeout=75)
+    assert [(x.startswith("command -v runuser"), t) for x, t in limites] == [(True, 75)]

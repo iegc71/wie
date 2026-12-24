@@ -147,6 +147,11 @@ COMMANDS: list[tuple[str, str, str]] = [
         "Sitios que wie recuerda al abrirlos: verlos (list) y olvidarlos (forget)",
         "wie sites list",
     ),
+    (
+        "undo",
+        "Vuelve atrás un cambio de wie desde su copia, o borra la copia (--delete)",
+        "wie undo usuario@IP ejemplo.com",
+    ),
 ]
 
 # Pasos para preparar a mano el respaldo que luego consume `wie import`:
@@ -1617,5 +1622,7 @@ def exportar_command(
 from wie import importar as _importar  # noqa: E402,F401
 # `wie backup` usa los helpers de importar: se registra después.
 from wie import salva as _salva  # noqa: E402,F401
-# `wie sites` usa los dos anteriores: se registra el último.
+# `wie sites` usa los dos anteriores.
 from wie import sites as _sites  # noqa: E402,F401
+# `wie undo` usa todo lo anterior: se registra el último.
+from wie import undo as _undo  # noqa: E402,F401

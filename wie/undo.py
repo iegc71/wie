@@ -15,6 +15,8 @@ Nada que pueda escribir el usuario web decide qué hace root:
 
 El manifiesto y los nombres que devuelve el servidor son datos: se validan
 antes de usarlos y todo entra en los scripts con `shlex.quote`.
+
+Aquí está también el comando `wie undo`.
 """
 
 from __future__ import annotations
@@ -27,12 +29,26 @@ import shlex
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import typer
+from rich.table import Table
+from rich.text import Text
+
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
-from wie.cli import _aviso_echo
-from wie import finding  # el módulo: puede estar aún a medio importar
+from wie.cli import (
+    _aviso_echo,
+    _error_echo,
+    _exito_echo,
+    _preguntar,
+    _secundario_echo,
+    _texto_echo,
+    app,
+    console,
+)
+from wie import finding, snapshot  # módulos: pueden estar aún a medio importar
 from wie.importar import (
     _DOMINIO_RE,
     _WP_RAPIDO,
@@ -40,6 +56,8 @@ from wie.importar import (
     _detalle,
     _humano,
     _parse_claves,
+    _si,
+    _vaciar_objetos,
 )
 from wie.importar import _ImportarError as WieError  # una sola clase de error
 
@@ -146,6 +164,12 @@ _MEDIR_APARTADO = r"""KB=0
 printf 'WIE\tnecesita_kb\t%s\n' "$KB"
 """
 
+# Ctrl+C corta el `ssh` de aquí, no lo que ya esté corriendo allí.
+_INTERRUMPIDO = (
+    "lo has interrumpido. La orden que estaba en marcha puede seguir en el servidor: espera "
+    "unos minutos antes de repetir."
+)
+
 _AUTOLOAD_PHP = r"""<?php
 // $args[0] = JSON {"opcion": "valor de autoload anterior"}, en base64.
 global $wpdb;
@@ -170,11 +194,13 @@ def _variables(**valores: str) -> str:
     return "".join(f"{nombre}={shlex.quote(valor)}\n" for nombre, valor in valores.items())
 
 
-def _como_dueno(s: Sitio, script: str, *, entrada: bytes | None = None):
+def _como_dueno(
+    s: Sitio, script: str, *, entrada: bytes | None = None, timeout: float | None = None
+):
     """Todo lo que toca la carpeta del sitio pasa por aquí, WP-CLI incluido."""
     r = s.remoto
     if r.modo != "root":
-        return r.run(script, entrada=entrada)
+        return r.run(script, entrada=entrada, timeout=timeout)
     # Como root, un enlace puesto por el sitio desviaría la escritura.
     orden = r.cabecera() + "ALLOWROOT=\ncd /\n" + script
     return r.run(
@@ -184,6 +210,7 @@ def _como_dueno(s: Sitio, script: str, *, entrada: bytes | None = None):
         entrada=entrada,
         como_dueno=False,
         sitio=False,
+        timeout=timeout,
     )
 
 
@@ -215,11 +242,11 @@ def _exigir_dueno(s: Sitio) -> None:
         raise WieError(f"no pude saber el uid de «{owner}», el dueño del sitio: no toco nada.")
 
 
-def _php(s: Sitio, codigo: str, *args: str):
-    """`Sitio.php`, como el dueño también cuando se entra como root."""
-    if s.remoto.modo == "root":
-        s = replace(s, remoto=SimpleNamespace(run=partial(_como_dueno, s)))
-    return s.php(codigo, *args)
+def _del_dueno(s: Sitio) -> Sitio:
+    """El sitio actuando siempre como su dueño, también si se entra como root."""
+    if s.remoto.modo != "root":
+        return s
+    return replace(s, remoto=SimpleNamespace(run=partial(_como_dueno, s)))
 
 
 def _base(s: Sitio) -> str:
@@ -301,6 +328,7 @@ def _entrada_de_root(e) -> bool:
         and _ruta_valida(e.get("ruta"), root=True)
         and _ruta_valida(e.get("real"), root=True)
         and isinstance(e.get("existia"), bool)
+        and isinstance(e.get("pendiente", False), bool)
     )
 
 
@@ -337,6 +365,9 @@ class Copia:
     _numero: int = 0
     _de_root: list[dict] | None = None  # lo escrito en el almacén; None: sin crear
     _listada: bool = False  # leída del servidor: puede tener cosas sin apuntar
+    apartado: str = ""  # tras `restaurar`: dónde queda lo que había
+    tablas_tocadas: bool = False  # `restaurar` ha llegado a importar, entero o no
+    avisos: list[str] = field(default_factory=list)  # de `restaurar`: lo que queda por hacer
 
     # --- Crear y listar -----------------------------------------------------
 
@@ -742,13 +773,13 @@ printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$R/$P" | cut -f1)"
         if not _entrada_de_root(entrada):
             raise WieError(f"no pude saber la ruta real de «{ruta}»: no la apunto.")
         antes = self._de_root
+        # Son dos manifiestos y entre uno y otro puede cortarse: la entrada queda
+        # pendiente hasta que el del sitio la menciona. Si apuntarla allí da error se
+        # queda así: un fallo de SSH no dice que no se llegara a escribir.
+        self._escribir_en_root([*antes, {**entrada, "pendiente": True}])
+        elemento = self._apuntar({"tipo": "fichero", "root": True, "id": numero})
         self._escribir_en_root([*antes, entrada])
-        try:
-            return self._apuntar({"tipo": "fichero", "root": True, "id": numero})
-        except WieError:
-            # Un `id` que el manifiesto del sitio no menciona impediría volver atrás.
-            self._escribir_en_root(antes)
-            raise
+        return elemento
 
     def autoload(self, opcion: str, antes: str) -> dict:
         """Apunta el `autoload` que tenía una opción. No escribe nada más en disco."""
@@ -776,11 +807,16 @@ printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$F" | cut -f1)"
             _ejecutar(
                 self.s,
                 "set -e\n" + _variables(B=self.ruta) + variables
-                + f'{{ [ ! -e "$B/{copia}" ] && [ ! -L "$B/{copia}" ]; }} || exit 3\n'
-                # Entre discos, `mv` copia: si falla a medias, la copia cortada no vale.
-                + f'mv "$F" "$B/{copia}" || {{ [ ! -e "$F" ] && [ ! -L "$F" ] || rm -f "$B/{copia}"; exit 3; }}\n'
+                + f'for X in "$B/{copia}" "$B/{copia}.parcial"; do '
+                + '{ [ ! -e "$X" ] && [ ! -L "$X" ]; } || exit 3; done\n'
+                # Entre discos, mover es copiar y puede morir a medias: con su nombre
+                # definitivo solo existe la copia entera, y el original sale al final.
+                + f'cp -pP "$F" "$B/{copia}.parcial" || {{ rm -f "$B/{copia}.parcial"; exit 3; }}\n'
                 # chmod sigue los enlaces: cambiaría los permisos de otro fichero.
-                + f'[ -L "$B/{copia}" ] || chmod 600 "$B/{copia}" || {{ mv "$B/{copia}" "$F"; exit 3; }}\n',
+                + f'[ -L "$B/{copia}.parcial" ] || chmod 600 "$B/{copia}.parcial" '
+                + f'|| {{ rm -f "$B/{copia}.parcial"; exit 3; }}\n'
+                + f'mv "$B/{copia}.parcial" "$B/{copia}"\n'
+                + 'rm -f "$F"\n',
                 f"apartar «{ruta}»",
             )
         except WieError as exc:
@@ -838,7 +874,9 @@ printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$F" | cut -f1)"
 
         Del manifiesto del sitio solo se toma su número: ruta, `existia` y copia
         salen de lo que solo root puede escribir. Se mira aunque el sitio no
-        mencione ninguno: si el almacén guarda alguno, el manifiesto no es el que era.
+        mencione ninguno: si el almacén guarda alguno confirmado, el manifiesto no
+        es el que era. Uno pendiente sin mencionar no cuenta: ese fichero no se
+        llegó a cambiar.
         """
         pedidos = [e["id"] for e in self.elementos if _es_de_root(e)]
         if not pedidos and not self.s.root:
@@ -849,7 +887,8 @@ printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$F" | cut -f1)"
                 raise WieError(f"la copia de root {self._almacen()} falta: no toco nada.")
             return list(self.elementos)
         por_id = {x["id"]: x for x in entradas}
-        if len(set(pedidos)) != len(pedidos) or set(pedidos) != set(por_id):
+        confirmados = {x["id"] for x in entradas if not x.get("pendiente")}
+        if len(set(pedidos)) != len(pedidos) or not confirmados <= set(pedidos) <= set(por_id):
             raise self._no_cuadra()
         return [
             {**{k: por_id[e["id"]][k] for k in ("id", "ruta", "real", "existia")},
@@ -919,7 +958,7 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
         tipo, vuelta = e["tipo"], vueltas[False]
         if tipo == "autoload":
             datos = base64.b64encode(json.dumps({e["opcion"]: e["antes"]}).encode()).decode()
-            respuesta = _php(self.s, _AUTOLOAD_PHP, datos)
+            respuesta = _del_dueno(self.s).php(_AUTOLOAD_PHP, datos)
             if not isinstance(respuesta, dict) or respuesta.get("fallos") != []:
                 raise WieError("WordPress no pudo cambiar el autoload.")
             return
@@ -965,6 +1004,8 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
             + 'S="$T/sustituido/$K"\n'
             + '{ [ ! -e "$S" ] && [ ! -L "$S" ]; } || exit 3\n'
             + "H=no\n"
+            # Un enlace roto se aparta entero: escribir en él crearía su destino.
+            + 'if [ -L "$F" ] && [ ! -e "$F" ]; then mv "$F" "$S"; H=enlace; fi\n'
         )
         if self._es_config(e["ruta"]):
             # Se rellena sin cambiar sus permisos: la copia está en 600.
@@ -979,7 +1020,10 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
                 'if [ -e "$F" ]; then cp -p "$F" "$S"; H=si; fi\n'
                 'poner() { cp -p "$1" "$F"; }\n'
             )
-        script += 'reponer() { if [ "$H" = si ]; then poner "$S"; else rm -f "$F"; fi; }\n'
+        script += (
+            'reponer() { if [ "$H" = si ]; then poner "$S"; return; fi; rm -f "$F"; '
+            '[ "$H" != enlace ] || mv "$S" "$F"; }\n'
+        )
         if e["existia"]:
             script += (
                 'mkdir -p "$(dirname "$F")"\n'
@@ -1011,9 +1055,18 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
             script += (
                 "if ! nginx -t; then\n  reponer\n"
                 '  echo "wie: nginx -t falla con la configuración restaurada; he repuesto la que había" >&2\n'
-                "  exit 4\nfi\nsystemctl reload nginx\n"
+                "  exit 4\nfi\n"
+                # La configuración es válida: si no recarga (nginx parado), se queda.
+                "systemctl reload nginx || printf 'WIE\\trecargar\\tsi\\n'\n"
             )
-        _ejecutar(self.s, script, "restaurar el fichero", root=True)
+        salida = _ejecutar(self.s, script, "restaurar el fichero", root=True)
+        if _parse_claves(salida).get("recargar") == "si":
+            aviso = (
+                f"Aviso: he repuesto {finding.limpio(e['ruta'])}, pero no pude recargar nginx "
+                "(¿está parado?). Falta recargar nginx: `systemctl reload nginx`, o arráncalo."
+            )
+            self.avisos.append(aviso)
+            _aviso_echo(aviso, err=True)
 
     def _restaurar_tablas(self, e: dict, vuelta: str, tamanos: dict[str, int]) -> None:
         actuales = [t for t in e["tablas"] if t in tamanos]  # las que falten no se pueden volcar
@@ -1023,6 +1076,7 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
                 self._volcar(vuelta, actuales, e["copia"], "no pude guardar las tablas actuales"),
                 "guardar las tablas actuales",
             )
+        self.tablas_tocadas = True
         _ejecutar(
             self.s,
             "set -e\n" + _variables(B=self.ruta, K=e["copia"])
@@ -1030,6 +1084,18 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
             + f'gzip -dc "$B/$K" | wpx db import - {_WP_RAPIDO}\n',
             "importar las tablas",
         )
+
+    def _exigir_validos(self) -> None:
+        if not all(_elemento_valido(e, self.s.remoto.cfg) for e in self.elementos):
+            raise WieError(
+                f"el manifiesto de {self.ruta} tiene datos que no son válidos: no toco nada."
+            )
+
+    def contenido(self) -> list[dict]:
+        """Lo que guarda, con lo de root leído de su almacén. No escribe nada."""
+        self._exigir_misma_web()
+        self._exigir_validos()
+        return self._leer_almacen()
 
     def restaurar(self) -> str | None:
         """Vuelve atrás del último elemento al primero y marca la copia `deshecha`.
@@ -1041,10 +1107,8 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
         if not self.elementos and self.ruta is None:
             return None
         self._exigir_misma_web()
-        if not all(_elemento_valido(e, self.s.remoto.cfg) for e in self.elementos):
-            raise WieError(
-                f"el manifiesto de {self.ruta} tiene datos que no son válidos: no toco nada."
-            )
+        self._exigir_validos()
+        self.avisos, self.tablas_tocadas = [], False
         _exigir_dueno(self.s)
         elementos = self._leer_almacen()  # antes que nada: si no cuadra, no se sigue
         if not elementos:
@@ -1072,20 +1136,333 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
                 f"{carpetas[True]}/vuelta-{fecha}", 'mkdir "$C/sustituido"\n', root=True
             )
         apartado = vueltas[False] + (f" (lo de root, en {vueltas[True]})" if con_root else "")
+        self.apartado = apartado
         for e in reversed(elementos):
             try:
                 self._restaurar(e, vueltas, tamanos)
-            except WieError as exc:
+            except (WieError, KeyboardInterrupt) as exc:
+                motivo = _INTERRUMPIDO if isinstance(exc, KeyboardInterrupt) else exc
                 raise WieError(
-                    f"no pude deshacer {_nombre(e)}: {exc} He parado ahí. Lo que había sigue en "
+                    f"no pude deshacer {_nombre(e)}: {motivo} He parado ahí. Lo que había sigue en "
                     f"su sitio o apartado en {apartado}; la copia, en {self.ruta}."
                 ) from exc
         self.estado = "deshecha"
         try:
             self._escribir_manifiesto()
-        except WieError as exc:
+        except (WieError, KeyboardInterrupt) as exc:
+            motivo = _INTERRUMPIDO if isinstance(exc, KeyboardInterrupt) else exc
             raise WieError(
-                f"he vuelto atrás, pero no pude marcar la copia como deshecha: {exc} Lo que había "
-                f"está en {apartado}."
+                f"he vuelto atrás, pero no pude marcar la copia como deshecha: {motivo} Lo que "
+                f"había está en {apartado}."
             ) from exc
         return vueltas[False]
+
+
+# --- El comando `wie undo` ----------------------------------------------------
+
+_CAMPOS_JSON = ("tipo", "ruta", "tablas", "opcion", "antes", "existia", "root")
+
+_CACHE_DE_OBJETOS = {
+    "sin_prefijo": "Redis no tiene prefijo, así que no lo he vaciado: `wie cache redis-enable`.",
+    "ajena": "La caché de objetos es de otro plugin y no la he vaciado: vacíala desde ese plugin.",
+    "fallo": "No pude vaciar la caché de objetos.",
+}
+
+
+def _session():
+    """`wie.session`, al usarlo: importa `salva`, que puede estar a medio cargar arriba."""
+    from wie import session
+
+    return session
+
+
+def _cuando(fecha: str, formato: str = "%d-%m-%Y %H:%M") -> str:
+    try:
+        return datetime.strptime(fecha, "%Y%m%d-%H%M%S").strftime(formato)
+    except ValueError:  # el manifiesto es un dato
+        return finding.limpio(fecha)
+
+
+def _leer_contenido(copia: Copia) -> tuple[list[dict], str]:
+    """(elementos, "") o ([], por qué no se puede leer)."""
+    try:
+        return copia.contenido(), ""
+    except WieError as exc:
+        return [], finding.limpio(str(exc))
+
+
+def _reposicion(e: dict) -> str:
+    """Qué pasará con un elemento, para el resumen previo a la pregunta."""
+    if e["tipo"] == "tablas":  # todas: ninguna se omite
+        return "las tablas " + ", ".join(finding.limpio(t) for t in e["tablas"])
+    nombre = finding.limpio(_nombre(e))
+    if e["tipo"] == "autoload":
+        return f"{nombre}: vuelve a «{e['antes']}»"
+    if e["tipo"] == "fichero" and not e["existia"]:
+        return f"{nombre}: no existía, así que se quita"
+    return nombre
+
+
+def _para_json(elemento: dict) -> dict:
+    def limpiar(valor):
+        if isinstance(valor, list):
+            return [finding.limpio(v) for v in valor]
+        return finding.limpio(valor) if isinstance(valor, str) else valor
+
+    return {k: limpiar(elemento[k]) for k in _CAMPOS_JSON if k in elemento}
+
+
+def _en_json(s: Sitio, copias: list[Copia]) -> None:
+    datos = []
+    for numero, copia in enumerate(copias, 1):
+        elementos, error = _leer_contenido(copia)
+        datos.append({
+            "numero": numero,
+            "fecha": finding.limpio(copia.fecha),
+            "comando": finding.limpio(copia.comando),
+            "estado": finding.limpio(copia.estado),
+            "carpeta": finding.limpio(copia.ruta),
+            "bytes": copia.bytes,
+            "elementos": [_para_json(e) for e in elementos],
+            "error": error or None,
+        })
+    _session().emitir("undo", sitio=s.dominio, copias=datos)
+
+
+def _tabla(copias: list[Copia], contenidos: list[tuple[list[dict], str]]) -> None:
+    tabla = Table(title="Copias, de la más nueva a la más vieja")
+    for columna in ("Nº", "Fecha", "Comando", "Qué guarda", "Tamaño", "Estado"):
+        tabla.add_column(columna, overflow="fold")
+    for numero, (copia, (elementos, error)) in enumerate(zip(copias, contenidos), 1):
+        guarda = f"no se puede leer: {error}" if error else "\n".join(
+            finding.limpio(_nombre(e)) for e in elementos
+        )
+        # `Text`: los corchetes que vengan del servidor no son formato.
+        tabla.add_row(*map(Text, (
+            str(numero), _cuando(copia.fecha), finding.limpio(copia.comando), guarda,
+            _humano(copia.bytes), finding.limpio(copia.estado),
+        )))
+    console.print(tabla)
+
+
+def _elegir(total: int) -> int:
+    """El índice de la copia elegida. Sin respuesta, sale con código 2."""
+    while True:
+        try:
+            respuesta = _preguntar(
+                "Número de la copia (vacío para salir)", default="", show_default=False
+            ).strip()
+        except typer.Abort:
+            respuesta = ""
+        if not respuesta:
+            _aviso_echo("Cancelado: no se ha cambiado nada.")
+            raise typer.Exit(code=2)
+        if respuesta.isdecimal() and 1 <= int(respuesta) <= total:
+            return int(respuesta) - 1
+        _error_echo(f"Error: escribe un número del 1 al {total}.")
+
+
+def _confirmar(pregunta: str) -> None:
+    if not _si(pregunta):
+        _aviso_echo("Cancelado: no se ha cambiado nada.")
+        raise typer.Exit(code=2)
+
+
+def _borrar_copia(s: Sitio, copia: Copia, elementos: list[dict], error: str) -> None:
+    _texto_echo(
+        f"Se borrará entera la copia del {_cuando(copia.fecha)} de "
+        f"`wie {finding.limpio(copia.comando)}`, de {s.dominio}:"
+    )
+    _texto_echo(f"  {finding.limpio(copia.ruta)}, también lo apartado al volver atrás")
+    if any(map(_es_de_root, copia.elementos)):
+        _texto_echo(f"  y su parte de root, {copia._almacen()}")
+    for e in elementos:
+        _secundario_echo(f"  guarda: {_reposicion(e)}")
+    if error:
+        _aviso_echo(f"No puedo leer lo que guarda: {error}")
+    _aviso_echo("Esto no se puede deshacer.")
+    _confirmar("¿Borrar la copia? [s/n]")
+    copia.borrar()
+    _session().anotar(s, "undo", f"borrada la copia {posixpath.basename(copia.ruta)}")
+    _exito_echo("Copia borrada.")
+
+
+def _resumir(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
+    """Todo lo que va a pasar, antes de preguntar."""
+    ruta = finding.limpio(copia.ruta)
+    _texto_echo(f"Sitio: {s.dominio}, en {finding.limpio(s.remoto.root)}")
+    _texto_echo(
+        f"Copia del {_cuando(copia.fecha)}, hecha por `wie {finding.limpio(copia.comando)}`. "
+        "Se va a reponer:"
+    )
+    for e in elementos:
+        _texto_echo(f"  - {_reposicion(e)}")
+    apartado = f"{ruta}/vuelta-…"
+    if any(map(_es_de_root, elementos)):
+        apartado += f" (lo de root, en {copia._almacen()}/vuelta-…)"
+    _secundario_echo(f"Lo que hay ahora no se borra: se aparta en {apartado}.")
+    if any(_es_de_root(e) and "nginx" in e["ruta"].split("/")[:-1] for e in elementos):
+        _secundario_echo("Se recargará nginx.")
+    if copia.estado != "hecha":
+        _aviso_echo(
+            "Aviso: el comando que creó esta copia no terminó: puede que guarde solo una parte "
+            "de lo que iba a cambiar."
+        )
+    if any(e["tipo"] == "tablas" for e in elementos):
+        _aviso_echo(
+            "Se perderá lo que se haya escrito en esas tablas desde el "
+            f"{_cuando(copia.fecha, '%d-%m a las %H:%M')}: pedidos, comentarios y ajustes. Queda "
+            f"guardado en `{ruta}/vuelta-…`, pero `wie` no lo repone solo."
+        )
+        _secundario_echo(
+            "Si el sitio usa Redis Object Cache sin prefijo propio, se añadirá "
+            f"WP_REDIS_PREFIX «{s.dominio}:» a wp-config.php."
+        )
+
+
+def _comprobar_web(s: Sitio, antes: snapshot.Foto | None) -> bool:
+    """Compara con la foto de antes y mira la portada. True si hay algo que atender."""
+    if antes is None:
+        _aviso_echo("No se ha podido comprobar la web: mírala a mano.")
+        return True
+    try:
+        despues = snapshot.tomar(s, [p.url for p in antes.paginas])
+    except WieError as exc:
+        _aviso_echo(f"No pude comprobar la web después ({finding.limpio(str(exc))}): mírala a mano.")
+        return True
+    peor = snapshot.comparar(antes, despues)
+    for frase in peor:
+        _aviso_echo(f"Ha empeorado: {frase}")
+    if antes.carga and despues.carga:
+        _aviso_echo(f"WordPress sigue sin cargar: {finding.limpio(despues.carga)}")
+    mal = snapshot.mal_portada(antes, despues)
+    if mal:
+        _aviso_echo(f"La web no se ve bien: {mal}.")
+    if peor or mal or despues.carga:
+        return True
+    _exito_echo("La web no ha empeorado.")
+    return False
+
+
+def _vaciar_cache(s: Sitio, web: Sitio, *, tablas: bool) -> bool:
+    """Vacía la caché de objetos y dice cómo ha ido. True si ha quedado sin vaciar."""
+    try:
+        objetos = _vaciar_objetos(web.remoto, s.dominio, poner_prefijo=tablas)
+    except WieError:
+        objetos = "fallo"
+    if objetos == "prefijo_nuevo":
+        _texto_echo(f"Redis: añadido el prefijo {s.dominio}:")
+    elif objetos not in ("vaciada", "sin_persistente"):
+        _aviso_echo(_CACHE_DE_OBJETOS.get(objetos, _CACHE_DE_OBJETOS["fallo"]))
+        return True
+    return False
+
+
+def _restaurar_copia(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
+    """Resumen, pregunta, foto, vuelta atrás, caché y comprobación."""
+    _resumir(s, copia, elementos)
+    _confirmar("¿Restaurar esta copia? [s/n]")
+    web = _del_dueno(s)
+    antes = None
+    # Que la foto falle o la web esté caída no impide deshacer: suele ser el motivo.
+    try:
+        antes = snapshot.tomar(web)
+    except WieError as exc:
+        _aviso_echo(f"Aviso: no pude fotografiar la web antes ({finding.limpio(str(exc))}). Sigo.")
+    except KeyboardInterrupt:
+        _aviso_echo(
+            "Has interrumpido la foto de la web: la salto y sigo con la restauración que has "
+            "confirmado. Otro Ctrl+C antes de que empiece la cancela."
+        )
+    if antes is not None and antes.carga:
+        _aviso_echo(
+            f"Aviso: WordPress ya no cargaba antes de deshacer: {finding.limpio(antes.carga)}"
+        )
+    _texto_echo("Restaurando...")
+    try:
+        copia.restaurar()
+    except WieError:
+        if copia.tablas_tocadas:  # WordPress seguiría sirviendo lo de antes de importar
+            try:
+                _vaciar_cache(s, web, tablas=True)
+            except KeyboardInterrupt:
+                _aviso_echo(_CACHE_DE_OBJETOS["fallo"])
+        raise
+    apartado = finding.limpio(copia.apartado)
+    _exito_echo(f"Restaurada. Lo que había quedó apartado en {apartado}.")
+    atender = bool(copia.avisos)
+    try:
+        _session().anotar(
+            s, "undo",
+            f"restaurada la copia {posixpath.basename(copia.ruta)} ({len(elementos)} elementos)",
+        )
+        tablas = any(e["tipo"] == "tablas" for e in elementos)
+        atender = _vaciar_cache(s, web, tablas=tablas) or atender
+        atender = _comprobar_web(web, antes) or atender
+    except KeyboardInterrupt:
+        _error_echo(
+            "Interrumpido: la copia ya está restaurada, pero no he terminado de vaciar la caché "
+            f"ni de comprobar la web. Lo que había está en {apartado}."
+        )
+        raise typer.Exit(code=1) from None
+    if atender:
+        _aviso_echo(f"Revisa la web. Lo que había antes de deshacer está en {apartado}.")
+        raise typer.Exit(code=2)
+
+
+# Los argumentos repiten los de `wie backup`: no se importan de `salva`, que puede
+# estar a medio cargar cuando se lee este módulo.
+@app.command("undo")
+def deshacer_command(
+    servidor: str = typer.Argument(None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."),
+    sitio: str = typer.Argument(None, help="Dominio del sitio; si falta, se pregunta."),
+    identity: Path = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
+    port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
+    borrar: bool = typer.Option(
+        False, "--delete", help="Borra la copia elegida en vez de restaurarla. No se puede deshacer."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Salida JSON; solo lista, no cambia nada."),
+) -> None:
+    """Vuelve atrás un cambio de wie: elige una copia y la restaura, o la borra."""
+    if as_json and borrar:
+        _session().emitir("undo", error="--delete no se puede usar con --json: --json nunca escribe.")
+        raise typer.Exit(code=1)
+    with _session().abrir_sitio(
+        servidor, sitio, identity, port, comando="undo", as_json=as_json, escribe=not as_json
+    ) as s:
+        try:
+            copias = Copia.listar(s)
+            if as_json:
+                _en_json(s, copias)
+                raise typer.Exit(code=0 if copias else 2)
+            if not copias:
+                _aviso_echo(
+                    f"No hay copias de {s.dominio}: wie guarda una antes de cada cambio. Las de "
+                    "`wie import` no tienen manifiesto y `wie undo` no las usa."
+                )
+                raise typer.Exit(code=2)
+            contenidos = [_leer_contenido(c) for c in copias]
+            _tabla(copias, contenidos)
+            elegida = _elegir(len(copias))
+            copia, (elementos, error) = copias[elegida], contenidos[elegida]
+            if borrar:
+                _borrar_copia(s, copia, elementos, error)
+                return
+            if error:
+                raise WieError(f"no puedo leer esta copia, así que no la restauro: {error}")
+            if copia.estado == "deshecha":
+                donde = f"{finding.limpio(copia.ruta)}/vuelta-*"
+                if any(map(_es_de_root, elementos)):
+                    donde += f" (lo de root, en {copia._almacen()}/vuelta-*)"
+                _aviso_echo(f"Esa copia ya se restauró. Lo que había entonces quedó en {donde}.")
+                raise typer.Exit(code=2)
+            if not elementos:
+                _aviso_echo("Esa copia no guarda nada que reponer.")
+                raise typer.Exit(code=2)
+            _restaurar_copia(s, copia, elementos)
+        except KeyboardInterrupt:
+            if borrar:
+                _error_echo(f"Puede que la copia haya quedado a medio borrar: {_INTERRUMPIDO}")
+                raise typer.Exit(code=1) from None
+            _aviso_echo("Interrumpido: no se ha restaurado nada.")
+            raise typer.Exit(code=2) from None
