@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import shlex
@@ -677,10 +678,267 @@ def test_restaurar_avisa_del_prefijo_de_redis_antes_de_preguntar(vps_falso, monk
         return respuestas[orden]
 
     monkeypatch.setattr(salva._Vps, "programa", programa)
-    monkeypatch.setattr(salva._Vps, "exigir_instalado", lambda self: None)
+    monkeypatch.setattr(salva._Vps, "exigir_instalado", lambda self, **kw: None)
     r = runner.invoke(app, ["backup", "restore", "u@vps"], input="1\nn\n")
     assert r.exit_code == 2, r.output
     aviso = ("Si el sitio usa Redis Object Cache sin prefijo propio, se añadirá "
              "WP_REDIS_PREFIX «a.com:» a wp-config.php.")
     assert r.output.index(aviso) < r.output.index("[s/n]")
     assert ordenes == ["lista", "preparar", "descartar"]
+
+
+# --- Programa del VPS de otra versión ----------------------------------------
+
+
+@pytest.fixture
+def con_programa(monkeypatch):
+    """Un VPS con esa huella instalada: devuelve lo que se le pide al programa."""
+
+    def montar(huella: str) -> list[str]:
+        ordenes = []
+
+        def ssh(self, remoto, **kw):
+            salida = f"{huella}  {salva._PROGRAMA}\n" if "sha256sum" in remoto else ""
+            return subprocess.CompletedProcess([], 0, salida.encode(), b"")
+
+        def programa(self, orden, *args, **kw):
+            ordenes.append(orden)
+            raise salva._SalvaError("hasta aquí")
+
+        monkeypatch.setattr(salva._Vps, "ssh", ssh)
+        monkeypatch.setattr(salva._Vps, "programa", programa)
+        monkeypatch.setattr(salva, "_conectar", lambda *a: None)
+        monkeypatch.setattr(salva, "_close_control_master", lambda *a: None)
+        return ordenes
+
+    return montar
+
+
+# Las que acaban en `vaciar_caches` del programa remoto.
+_VACIAN = [["restore", "u@vps"], ["restore", "u@vps", "a.com"], ["recover", "u@vps", "a.com"]]
+
+
+@pytest.mark.parametrize("grupo", [["backup"], ["salva"]])
+@pytest.mark.parametrize("args", _VACIAN)
+def test_con_otra_version_no_se_restaura_ni_se_recupera(con_programa, grupo, args):
+    ordenes = con_programa("0" * 64)
+    args = [{"restore": "restaurar", "recover": "recuperar"}[args[0]], *args[1:]] \
+        if grupo == ["salva"] else args
+    r = runner.invoke(app, [*grupo, *args], input="s\n1\ns\n")
+    assert r.exit_code == 1, r.output
+    assert ordenes == []  # ni siquiera se mira la lista: nada se toca
+    assert "otra versión" in r.output and "`wie backup schedule`" in r.output
+    assert "[s/n]" not in r.output
+
+
+@pytest.mark.parametrize("args", _VACIAN)
+def test_con_otra_version_el_json_lo_dice(con_programa, args):
+    ordenes = con_programa("0" * 64)
+    r = runner.invoke(app, ["backup", *args, "--json"])
+    assert r.exit_code == 1 and ordenes == []
+    error = json.loads(r.stdout[r.stdout.index("{"):])["error"]
+    # `schedule --json` no instala nada: hay que decirlo.
+    assert "`wie backup schedule` sin `--json`" in error
+
+
+@pytest.mark.parametrize("args, orden", [
+    (["list", "u@vps"], "lista"),
+    (["status", "u@vps"], "estado"),
+    (["now", "u@vps"], "salvar"),
+    (["test", "u@vps"], "lista"),
+])
+def test_con_otra_version_las_demas_solo_avisan(con_programa, args, orden):
+    ordenes = con_programa("0" * 64)
+    r = runner.invoke(app, ["backup", *args])
+    assert ordenes == [orden]
+    assert "otra versión" in r.output
+
+
+@pytest.mark.parametrize("args, respuesta, orden", [
+    (["restore", "u@vps"], "", "lista"),
+    (["recover", "u@vps", "a.com"], "s\n", "recuperar"),
+])
+def test_con_la_misma_version_se_sigue(con_programa, args, respuesta, orden):
+    ordenes = con_programa(hashlib.sha256(salva._programa_local()).hexdigest())
+    r = runner.invoke(app, ["backup", *args], input=respuesta)
+    assert ordenes == [orden]
+    assert "otra versión" not in r.output
+
+
+# --- Actualizar el programa sin el WordPress de los sitios -------------------
+
+
+_CONFIGURADO = {
+    "configurado": True, "destino": "/mnt/data/wie-salvas", "hora": "04:15",
+    "sitios": {"a.com": {"raiz": "/var/www/a.com/htdocs", "config": "/var/www/a.com/wp-config.php",
+                         "activo": True, "ultima": None, "salva_de_hoy": False}},
+}
+
+
+@pytest.fixture
+def vps_sin_wordpress(monkeypatch):
+    """Con a.com en una restauración a medias, su raíz se queda sin WordPress."""
+
+    def montar(*encontrados: str, info: dict = _CONFIGURADO) -> list[tuple[str, bytes]]:
+        ordenes = []
+
+        def ssh(self, remoto, *, entrada=b"", ver_avisos=False):
+            ordenes.append((remoto, entrada))
+            salida = ""
+            if "CANDIDATE" in remoto:
+                salida = "".join(
+                    f"CANDIDATE\t/var/www/{d}/htdocs\t/var/www/{d}/wp-config.php\t6.8\n"
+                    for d in encontrados
+                )
+            elif remoto.endswith("- info"):
+                salida = json.dumps(info)
+            elif remoto.endswith("- volumenes"):
+                salida = json.dumps({**_volumenes(), "sin_montar": [], "zona": "CST"})
+            elif remoto.endswith(" configurar"):
+                salida = json.dumps({"destino": "/mnt/data/wie-salvas", "hora": "04:15",
+                                     "movidos": [], "anterior": None, "clave_nueva": False})
+            elif remoto.endswith(" clave"):
+                salida = json.dumps({"clave": "ab" * 32})
+            elif remoto.endswith(" instalar-restic"):
+                salida = "{}"
+            return subprocess.CompletedProcess([], 0, salida.encode(), b"")
+
+        monkeypatch.setattr(salva._Vps, "ssh", ssh)
+        monkeypatch.setattr(salva, "_conectar", lambda *a: None)
+        monkeypatch.setattr(salva, "_close_control_master", lambda *a: None)
+        monkeypatch.setattr(salva, "_guardar_en_llavero", lambda *a: True)
+        return ordenes
+
+    return montar
+
+
+def _programa(ordenes) -> list[str]:
+    """Lo que se le pide al programa instalado, y si se ha instalado."""
+    hechas = []
+    for remoto, _ in ordenes:
+        if "cat >" in remoto:
+            hechas.append("instalar")
+        elif salva._PROGRAMA in remoto and "sha256sum" not in remoto:
+            hechas.append(remoto.split(salva._PROGRAMA)[1].split()[0])
+    return hechas
+
+
+@pytest.mark.parametrize("encontrados, args", [
+    ((), []),
+    ((), ["--site", "a.com"]),
+    (("b.com",), ["--site", "a.com"]),
+])
+def test_sin_su_wordpress_se_puede_actualizar_el_programa(vps_sin_wordpress, encontrados, args):
+    ordenes = vps_sin_wordpress(*encontrados)
+    r = runner.invoke(app, ["backup", "schedule", "u@vps", *args], input="s\n")
+    assert r.exit_code == 0, r.output
+    assert _programa(ordenes) == ["instalar", "instalar-restic", "configurar", "clave"]
+    [datos] = [json.loads(e) for o, e in ordenes if o.endswith(" configurar")]
+    # Sin sitios: el programa conserva los que tenía, y cuáles estaban activos.
+    assert datos == {"sitios": [], "destino": "/mnt/data/wie-salvas", "hora": "04:15", "mover": False}
+    assert r.output.index("a.com") < r.output.index("[s/n]")
+    assert "wie backup recover" in r.output
+
+
+def test_actualizar_el_programa_pide_confirmacion(vps_sin_wordpress):
+    ordenes = vps_sin_wordpress()
+    r = runner.invoke(app, ["backup", "schedule", "u@vps"], input="\n")
+    assert r.exit_code == 2 and "no se ha cambiado nada" in r.output
+    assert "[s/n]" in r.output and _programa(ordenes) == []
+
+
+@pytest.mark.parametrize("args, dicho", [
+    (["--site", "otro.com"], "otro.com"),
+    (["--dest", "/otra/carpeta"], "--dest"),
+    (["--time", "25:00"], "HH:MM"),
+])
+def test_actualizar_el_programa_no_admite_otros_cambios(vps_sin_wordpress, args, dicho):
+    ordenes = vps_sin_wordpress()
+    r = runner.invoke(app, ["backup", "schedule", "u@vps", *args], input="s\n")
+    assert r.exit_code == 1 and dicho in r.output
+    assert _programa(ordenes) == []
+
+
+def test_sin_wordpress_ni_salvas_configuradas_no_se_instala_nada(vps_sin_wordpress):
+    ordenes = vps_sin_wordpress(info={"configurado": False, "sitios": {}})
+    r = runner.invoke(app, ["backup", "schedule", "u@vps"], input="s\n")
+    assert r.exit_code == 1 and "no encontré ningún WordPress" in r.output
+    assert _programa(ordenes) == []
+
+
+def test_sin_wordpress_el_json_es_solo_el_plan(vps_sin_wordpress):
+    ordenes = vps_sin_wordpress()
+    r = runner.invoke(app, ["backup", "schedule", "u@vps", "--json"])
+    plan = json.loads(r.stdout[r.stdout.index("{"):])
+    assert r.exit_code == 0 and plan["sitios"] == [] and plan["programados"] == ["a.com"]
+    assert _programa(ordenes) == []
+
+
+def test_con_otros_wordpress_se_dice_como_actualizar_solo_el_programa(vps_sin_wordpress):
+    vps_sin_wordpress("b.com")
+    r = runner.invoke(app, ["backup", "schedule", "u@vps"], input="\n")
+    assert "--site a.com" in r.output
+
+
+def test_un_sitio_quitado_no_se_da_por_programado(vps_sin_wordpress):
+    quitado = {**_CONFIGURADO["sitios"]["a.com"], "activo": False}
+    vps_sin_wordpress("b.com", info={**_CONFIGURADO, "sitios": {"a.com": quitado}})
+    r = runner.invoke(app, ["backup", "schedule", "u@vps"], input="\n")
+    assert "--site a.com" not in r.output
+
+
+# --- Configurar con el volumen de las salvas sin montar ----------------------
+
+
+def _ya_configurado(etc, monkeypatch, *, montado: bool):
+    """Salvas configuradas en `disco/wie-salvas`. Devuelve el destino y lo que se toca."""
+    disco = etc.resolve() / "disco"
+    destino = disco / "wie-salvas"
+    monkeypatch.setattr(srv, "CONFIG", etc / "etc" / "salvas.json")
+    srv.escribir_json(srv.CONFIG, {
+        "destino": str(destino), "montaje": str(disco) if not montado else "/", "uuid": "",
+        "hora": "03:00", "sitios": {"a.com": {"raiz": str(etc / "a.com" / "htdocs"), "config": "x"}},
+    })
+    tocado: list[str] = []
+    monkeypatch.setattr(srv, "asegurar_repo", tocado.append)
+    monkeypatch.setattr(srv, "escribir_temporizador", tocado.append)
+    return destino, tocado
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
+@pytest.mark.parametrize("datos", [
+    {},  # actualizar solo el programa
+    {"sitios": [{"nombre": "b.com", "raiz": "/var/www/b.com/htdocs", "config": "y"}]},
+])
+def test_configurar_sin_el_volumen_montado_no_escribe_en_otro_disco(etc, monkeypatch, datos):
+    destino, tocado = _ya_configurado(etc, monkeypatch, montado=False)
+    antes = srv.CONFIG.read_text()
+    with pytest.raises(srv.Fallo, match="no está montado"):
+        srv.configurar({**datos, "destino": str(destino)})
+    assert not destino.exists() and tocado == []
+    assert srv.CONFIG.read_text() == antes
+    # Sin el volumen no se ven las salvas: tampoco se crea una clave nueva.
+    assert not srv.CLAVE.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
+def test_mover_sin_el_volumen_montado_no_crea_el_destino_nuevo(etc, monkeypatch):
+    _, tocado = _ya_configurado(etc, monkeypatch, montado=False)
+    nuevo = etc.resolve() / "nuevo"
+    with pytest.raises(srv.Fallo, match="no está montado"):
+        srv.configurar({"destino": str(nuevo), "mover": True})
+    assert not nuevo.exists() and tocado == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
+def test_empezar_de_cero_en_otro_sitio_no_exige_el_volumen_viejo(etc, monkeypatch):
+    _ya_configurado(etc, monkeypatch, montado=False)
+    nuevo = etc.resolve() / "nuevo"
+    assert srv.configurar({"destino": str(nuevo), "mover": False})["destino"] == str(nuevo)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="programa del servidor, solo Unix")
+def test_configurar_en_el_mismo_destino_disponible_sigue_igual(etc, monkeypatch):
+    destino, tocado = _ya_configurado(etc, monkeypatch, montado=True)
+    assert srv.configurar({})["destino"] == str(destino)
+    assert destino.is_dir() and str(destino / "a.com") in tocado

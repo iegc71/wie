@@ -119,11 +119,19 @@ class _Vps:
         if r.returncode != 0:
             raise _SalvaError(f"no pude instalar el programa en {_PROGRAMA}.")
 
-    def exigir_instalado(self) -> None:
+    def exigir_instalado(self, *, vacia_caches: bool = False) -> None:
+        """Con `vacia_caches`, otra versión del programa no vale: las órdenes que acaban
+        vaciando cachés con la antigua borran Redis y nginx de todos los sitios."""
         huella = self.huella_instalada()
         if not huella:
             raise _SalvaError("las salvas no están configuradas en este VPS: ejecuta antes `wie backup schedule`.")
         if huella != hashlib.sha256(_programa_local()).hexdigest():
+            if vacia_caches:
+                raise _SalvaError(
+                    "el VPS tiene otra versión del programa de salvas, que puede vaciar Redis y "
+                    "nginx de todos los sitios: no se ha tocado nada. Ejecuta antes "
+                    "`wie backup schedule` sin `--json`, que la actualiza, y repite esta orden."
+                )
             _aviso_echo(
                 "El VPS tiene otra versión del programa de salvas; `wie backup schedule` la actualiza.",
                 err=True,
@@ -257,6 +265,12 @@ def _elegir_sitios(sitios: list[dict], otros: list[str], info: dict, pedidos: li
         typer.echo(f"  {i}. {s['nombre']}{extra}")
     for nombre in otros:
         _secundario_echo(f"  -  {nombre}  no incluido: no es WordPress")
+    activos = {n for n, s in programados.items() if s.get("activo", True)}
+    for nombre in sorted(activos - {s["nombre"] for s in sitios}):
+        _secundario_echo(
+            f"  -  {nombre}  programado, pero no encuentro su WordPress: con «--site {nombre}» "
+            "solo se actualiza el programa"
+        )
     if pedidos:
         por_nombre = {s["nombre"]: s for s in sitios}
         faltan = [p for p in pedidos if p not in por_nombre]
@@ -369,6 +383,66 @@ _PUERTO = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=6553
 _JSON = typer.Option(False, "--json", help="Salida JSON; en órdenes que cambian algo, solo el plan.")
 
 
+def _configurar(vps: _Vps, datos: dict) -> dict:
+    """Guarda la configuración en el VPS y una copia de la clave en el llavero."""
+    try:
+        hecho = vps.programa("configurar", entrada=json.dumps(datos).encode())
+    except _SalvaError as exc:
+        clave = _leer_del_llavero(vps.servidor)
+        if "falta la clave" not in str(exc) or not clave:
+            raise
+        _aviso_echo(str(exc))
+        if not _si("Tengo la clave de este VPS en el llavero. ¿Usarla? [s/n]", default="s"):
+            raise
+        hecho = vps.programa("configurar", entrada=json.dumps({**datos, "clave": clave}).encode())
+    _exito_echo(f"Programado: cada día a las {hecho['hora']}, en {hecho['destino']}.")
+
+    if _guardar_en_llavero(vps.servidor, vps.programa("clave")["clave"]):
+        _exito_echo(
+            f"Clave de las salvas guardada en {plataforma.nombre_llavero()} "
+            f"(«{_LLAVERO}», cuenta {vps.servidor})."
+        )
+    else:
+        _aviso_echo(
+            "No pude guardar la clave en un llavero de este equipo. Guarda tú una copia: en el "
+            "VPS, `sudo cat /etc/wie/salvas.key`. Sin ella las salvas no se abren."
+        )
+    return hecho
+
+
+def _actualizar_programa(vps: _Vps, info: dict, destino: str | None, hora: str | None) -> None:
+    """Instala el programa sin cambiar qué se salva, cuando no aparece el WordPress.
+
+    Una restauración a medias deja la raíz sin él, y `recover` necesita el programa nuevo.
+    """
+    actual = info["destino"]
+    if destino and destino.rstrip("/") != actual.rstrip("/"):
+        raise _SalvaError("sin el WordPress de los sitios no se mueven las salvas: repite sin --dest.")
+    hora = hora or info.get("hora") or "03:00"
+    if not _HORA_RE.match(hora):
+        raise _SalvaError("la hora debe tener el formato HH:MM.")
+    programados = [n for n, s in info["sitios"].items() if s.get("activo", True)]
+    _aviso_echo(
+        "No encuentro el WordPress (una restauración a medias deja la carpeta sin él): solo se "
+        "actualiza el programa de salvas."
+    )
+    _texto_echo("Resumen:")
+    typer.echo(f"  Sitios programados: {', '.join(sorted(programados)) or 'ninguno'} (no cambian)")
+    typer.echo(f"  Ubicación:          {actual}")
+    typer.echo(f"  Cuándo:             cada día a las {hora}")
+    if not _si("¿Actualizar el programa de salvas en el VPS? [s/n]"):
+        _aviso_echo("Cancelado: no se ha cambiado nada en el VPS.")
+        raise typer.Exit(code=2)
+
+    _secundario_echo("Instalando...")
+    vps.instalar_programa()
+    vps.programa("instalar-restic")
+    _configurar(vps, {"sitios": [], "destino": actual, "hora": hora, "mover": False})
+    _secundario_echo(
+        "Si una restauración quedó a medias: `wie backup recover <servidor> <sitio>`."
+    )
+
+
 @salva_app.command("programar", hidden=True)
 @salva_app.command("schedule")
 def programar(
@@ -385,9 +459,10 @@ def programar(
         if not as_json:
             _secundario_echo("Mirando los sitios y los volúmenes del VPS (solo lectura)...")
         sitios, otros = _sitios_del_vps(vps)
-        if not sitios:
-            raise _SalvaError("no encontré ningún WordPress en el VPS.")
         info = vps.sin_instalar("info")
+        programados = info.get("sitios", {})
+        if not sitios and not programados:
+            raise _SalvaError("no encontré ningún WordPress en el VPS.")
         volumenes = vps.sin_instalar("volumenes")
         actual = info.get("destino")
         if as_json:
@@ -398,7 +473,13 @@ def programar(
             )
             return
 
-        elegidos = _elegir_sitios(sitios, otros, info, sitio)
+        encontrados = {s["nombre"] for s in sitios}
+        # Los que ya están programados se conservan aunque ahora no se encuentren.
+        pedidos = [p for p in sitio if p in encontrados or p not in programados]
+        if programados and not pedidos and (sitio or not sitios):
+            _actualizar_programa(vps, info, destino, hora)
+            return
+        elegidos = _elegir_sitios(sitios, otros, info, pedidos)
         if not elegidos:
             _aviso_echo("Sin selección: no se ha cambiado nada.")
             raise typer.Exit(code=2)
@@ -438,28 +519,7 @@ def programar(
             "sitios": [{k: s[k] for k in ("nombre", "raiz", "config")} for s in elegidos],
             "destino": destino, "hora": hora, "mover": mover,
         }
-        try:
-            hecho = vps.programa("configurar", entrada=json.dumps(datos).encode())
-        except _SalvaError as exc:
-            clave = _leer_del_llavero(vps.servidor)
-            if "falta la clave" not in str(exc) or not clave:
-                raise
-            _aviso_echo(str(exc))
-            if not _si("Tengo la clave de este VPS en el llavero. ¿Usarla? [s/n]", default="s"):
-                raise
-            hecho = vps.programa("configurar", entrada=json.dumps({**datos, "clave": clave}).encode())
-        _exito_echo(f"Programado: cada día a las {hecho['hora']}, en {hecho['destino']}.")
-
-        if _guardar_en_llavero(vps.servidor, vps.programa("clave")["clave"]):
-            _exito_echo(
-                f"Clave de las salvas guardada en {plataforma.nombre_llavero()} "
-                f"(«{_LLAVERO}», cuenta {vps.servidor})."
-            )
-        else:
-            _aviso_echo(
-                "No pude guardar la clave en un llavero de este equipo. Guarda tú una copia: en el "
-                "VPS, `sudo cat /etc/wie/salvas.key`. Sin ella las salvas no se abren."
-            )
+        hecho = _configurar(vps, datos)
 
         ya = {n for n, s in info.get("sitios", {}).items() if s.get("salva_de_hoy")}
         pendientes = [s["nombre"] for s in elegidos if s["nombre"] not in ya or destino != actual and not mover]
@@ -633,7 +693,7 @@ def restaurar(
 ) -> None:
     """Restaura un sitio a una fecha, con una salva puntual antes de tocar nada."""
     with _sesion(servidor, identity, port, "salva restaurar", as_json) as vps:
-        vps.exigir_instalado()
+        vps.exigir_instalado(vacia_caches=True)
         datos = vps.programa("lista", *_args_sitio(sitio))
         if as_json:
             _json("salva restaurar", mode="plan", **datos)
@@ -721,7 +781,7 @@ def recuperar(
 ) -> None:
     """Devuelve un sitio a como estaba si una restauración se quedó a medias."""
     with _sesion(servidor, identity, port, "salva recuperar", as_json) as vps:
-        vps.exigir_instalado()
+        vps.exigir_instalado(vacia_caches=True)
         if as_json:
             _json("salva recuperar", mode="plan", sitio=sitio)
             return

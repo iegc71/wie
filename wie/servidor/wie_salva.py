@@ -956,12 +956,15 @@ def configurar(datos: dict) -> dict:
         raise Fallo(f"hora no válida: {hora!r} (usa HH:MM).")
     destino = validar_destino(datos.get("destino") or actual.get("destino") or DESTINO_PREDETERMINADO, sitios)
     viejo = actual.get("destino")
+    # Antes de crear nada: sin el volumen montado, la carpeta nacería en el disco del sistema
+    # y quedaría guardado como si fuera el de las salvas.
+    if viejo and (destino == viejo or datos.get("mover")):
+        comprobar_volumen(actual)
     clave_nueva = asegurar_clave(datos.get("clave") or "", [d for d in (viejo, destino) if d])
     Path(destino).mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(destino, 0o700)
     movidos: list[str] = []
     if viejo and viejo != destino and datos.get("mover"):
-        comprobar_volumen(actual)
         movidos = mover_repositorios(viejo, destino, list(sitios))
     montaje, uuid = datos_de_volumen(destino)
     config = {"destino": destino, "montaje": montaje, "uuid": uuid, "hora": hora, "sitios": sitios}
