@@ -196,13 +196,12 @@ MIGRAR_PASOS: list[dict[str, str]] = [
     {
         "titulo": "Pasa la ubicación del fichero a wie import",
         "detalle": (
-            "Copia la ruta completa del fichero en este Mac y pásasela al comando "
-            "de importación, por ejemplo: wie import \"/ruta/<sitio>.zip\" "
-            "--into <destino>. Sin --apply, import solo mostrará qué haría; "
-            "con --apply sustituirá wp-content, la base de datos y los ajustes "
-            "de wp-config.php en el destino (conservando las credenciales del "
-            "destino). Este comando de importación está todavía pendiente de "
-            "crear: esta ayuda describe el paso manual previo."
+            "Copia la ruta completa del fichero en tu computadora y pásasela al "
+            "comando de importación: wie import \"/ruta/<sitio>.zip\" usuario@IP "
+            "-d <dominio>. El destino es un VPS con un WordPress limpio. Primero "
+            "comprueba el zip y el VPS en solo lectura y, con tu confirmación, "
+            "guarda una copia del destino y sustituye wp-content y la base de "
+            "datos (conserva las credenciales del destino)."
         ),
     },
 ]
@@ -210,7 +209,7 @@ MIGRAR_PASOS: list[dict[str, str]] = [
 MIGRAR_AVISOS: list[str] = [
     "El zip contiene wp-config.php, así que contiene secretos: guárdalo en un sitio local seguro, no lo subas a git ni lo compartas.",
     "Si falta alguna de las tres piezas (wp-config.php, wp-content o la base de datos), el respaldo no está completo y no se debe importar.",
-    "No descomprimas el respaldo directamente sobre el sitio destino: wie import lo extraerá aislado y lo escaneará antes de tocar nada.",
+    "No descomprimas el respaldo sobre el sitio destino: pásale el zip tal cual a wie import, que lo comprueba entero antes de tocar nada.",
 ]
 
 
@@ -276,7 +275,7 @@ def como_migrar_command(
                         "base de datos exportada (.sql o .sql.gz)",
                     ],
                     "warnings": MIGRAR_AVISOS,
-                    "next_command": 'wie import "/ruta/<sitio>.zip" --into <destino>',
+                    "next_command": 'wie import "/ruta/<sitio>.zip" usuario@IP -d <dominio>',
                 },
                 ensure_ascii=False,
                 indent=2,

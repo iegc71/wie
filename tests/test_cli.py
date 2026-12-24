@@ -2,6 +2,7 @@ import gzip
 import io
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -108,6 +109,33 @@ def test_import_acepta_domain_y_dominio(opcion):
 def test_la_carpeta_de_las_salvas_acepta_dest_y_destino(opcion):
     params = _parametros(["salva", "programar"], [opcion, "/mnt/salvas"])
     assert params["destino"] == "/mnt/salvas"
+
+
+@pytest.mark.parametrize("args", [[], ["--json"]])
+def test_migration_guide_no_menciona_opciones_que_no_existen(args):
+    result = runner.invoke(app, ["migration-guide", *args])
+    assert result.exit_code == 0
+    for texto in ("--into", "--apply", "pendiente de"):
+        assert texto not in result.output
+
+
+def test_migration_guide_termina_en_un_import_que_funciona():
+    data = json.loads(runner.invoke(app, ["migration-guide", "--json"]).output)
+    orden = data["next_command"]
+    assert orden == 'wie import "/ruta/<sitio>.zip" usuario@IP -d <dominio>'
+    params = _parametros(["import"], shlex.split(orden)[2:])
+    assert (params["servidor"], params["dominio"]) == ("usuario@IP", "<dominio>")
+    assert orden in data["steps"][-1]["detail"]
+
+
+def test_la_ci_prueba_las_dos_versiones_de_wp_cli():
+    raiz = Path(__file__).resolve().parent.parent
+    ci = (raiz / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+    trabajo = ci.split("\n  linux-real:\n", 1)[1]
+    assert 'wp-cli: ["2.12.0", "3.0.1"]' in trabajo
+    assert "WPCLI_VERSION: ${{ matrix.wp-cli }}" in trabajo
+    script = (raiz / "tests/e2e/linux.sh").read_text(encoding="utf-8")
+    assert "\nWPCLI_VERSION=${WPCLI_VERSION:-3.0.1}\n" in script
 
 
 def test_como_migrar_explica_el_respaldo():

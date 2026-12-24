@@ -10,7 +10,7 @@ if [ "${CI:-}" != "true" ]; then
 fi
 
 REPO=$PWD
-WPCLI_VERSION=2.12.0
+WPCLI_VERSION=${WPCLI_VERSION:-3.0.1}
 USUARIO=$(id -un)
 paso() { printf '\n=== %s\n' "$*"; }
 
@@ -139,6 +139,36 @@ if grep -qE "La web no responde|No pude probar la web" restaurar.log; then exit 
 
 wie salva probar "$DESTINO" -i "$CLAVE"
 wie salva lista "$DESTINO" -i "$CLAVE"
+
+paso "undo: copiar un plugin y wp_options, cambiarlos y volver atrás"
+PLUGIN=/var/www/prueba.test/htdocs/wp-content/plugins/wie-ci
+sudo -u www-data mkdir "$PLUGIN"
+printf '<?php\n// Plugin Name: wie-ci\n' | sudo -u www-data tee "$PLUGIN/wie-ci.php" >/dev/null
+wpp plugin activate wie-ci --quiet
+wpp option add wie_ci antes --quiet
+ANTES=$(sudo sha256sum "$PLUGIN/wie-ci.php")
+# Con el Python donde está instalado wie: todavía no hay comando que cree una copia.
+"$(uv tool dir)/wie/bin/python" - "$DESTINO" "$CLAVE" <<'PY'
+import sys
+from pathlib import Path
+
+from wie.session import abrir_sitio
+from wie.undo import Copia
+
+servidor, clave = sys.argv[1], Path(sys.argv[2])
+with abrir_sitio(servidor, "prueba.test", clave, None, comando="e2e", as_json=False, escribe=True) as s:
+    copia = Copia.crear(s, "e2e")
+    copia.carpeta("wp-content/plugins/wie-ci")
+    copia.tablas(["wp_options"])
+    copia.terminar()
+PY
+echo '// cambiado' | sudo -u www-data tee -a "$PLUGIN/wie-ci.php" >/dev/null
+wpp option update wie_ci despues --quiet
+# Respuestas: la única copia y confirmar.
+printf '1\ns\n' | wie undo "$DESTINO" prueba.test -i "$CLAVE" 2>&1 | tee undo.log
+[ "$(sudo sha256sum "$PLUGIN/wie-ci.php")" = "$ANTES" ]
+[ "$(sudo stat -c %U "$PLUGIN/wie-ci.php")" = www-data ]
+[ "$(wpp option get wie_ci)" = antes ]
 
 paso "exportar"
 mkdir -p "$RUNNER_TEMP/salida"

@@ -49,13 +49,19 @@ jobs:
           dbus-run-session -- bash -c 'echo ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && uv run --no-project pytest -q tests/test_plataforma.py -k llavero_real'
 
   linux-real:
-    name: Linux de punta a punta (salva, exportar, importar)
+    name: Linux de punta a punta (salva, undo, exportar, importar) / WP-CLI ${{ matrix.wp-cli }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        wp-cli: ["2.12.0", "3.0.1"]
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: false
       - name: Probar contra este mismo Linux por SSH
+        env:
+          WPCLI_VERSION: ${{ matrix.wp-cli }}
         run: bash tests/e2e/linux.sh
