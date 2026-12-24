@@ -1116,15 +1116,20 @@ def _probar_redis(remoto: _Remoto) -> tuple[str, str]:
 
 
 # `wp cache flush` puede vaciar el Redis de TODOS los sitios del servidor: este
-# script solo vacía cuando es seguro. Necesita D (dominio) y PONER (yes o no).
+# script solo vacía cuando es seguro. El drop-in se busca en WP_CONTENT_DIR, que puede
+# no ser $R/wp-content; si no se sabe cuál es y ahí no hay ninguno, no vacía.
+# Necesita D (dominio) y PONER (yes o no).
 _OBJETOS_SCRIPT = r"""
-F="$R/wp-content/object-cache.php"; export WP_REDIS_SELECTIVE_FLUSH=1
+export WP_REDIS_SELECTIVE_FLUSH=1
+C=$(wpx eval 'echo "\nWIE_C=", WP_CONTENT_DIR, "\n";' --skip-plugins --skip-themes 2>/dev/null | sed -n 's/^WIE_C=//p' | tail -n 1)
+F="${C:-$R/wp-content}/object-cache.php"
 if [ ! -f "$F" ]; then
-  wpx cache flush --skip-plugins --skip-themes >/dev/null 2>&1; E=sin_persistente
+  if [ -n "$C" ]; then wpx cache flush --skip-plugins --skip-themes >/dev/null 2>&1; E=sin_persistente
+  else E=fallo; fi
 elif ! grep -q 'Redis Object Cache' "$F"; then
   E=ajena
 else
-  P=$(wpx eval '$p = defined("WP_REDIS_PREFIX") && WP_REDIS_PREFIX !== ""; $s = defined("WP_REDIS_SELECTIVE_FLUSH") && WP_REDIS_SELECTIVE_FLUSH; echo "WIE_P=", $p ? ($s ? "si" : "total") : "no", "\n";' --skip-plugins --skip-themes 2>/dev/null | grep '^WIE_P=')
+  P=$(wpx eval '$p = defined("WP_REDIS_PREFIX") && trim((string) WP_REDIS_PREFIX) !== ""; $s = defined("WP_REDIS_SELECTIVE_FLUSH") && WP_REDIS_SELECTIVE_FLUSH; echo "WIE_P=", $p ? ($s ? "si" : "total") : "no", "\n";' --skip-plugins --skip-themes 2>/dev/null | grep '^WIE_P=')
   case "$P" in
     WIE_P=si) wpx cache flush --skip-plugins --skip-themes >/dev/null 2>&1 && E=vaciada || E=fallo;;
     WIE_P=no) E=sin_prefijo

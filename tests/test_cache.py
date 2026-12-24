@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from falsos import sitio_falso  # antes que wie.cache
+from falsos import respuestas, sitio_falso  # antes que wie.cache
 from test_session import _reglas as _reglas_de_abrir, _simular_ssh
 import wie.cache as cache
 from wie.cli import app
@@ -245,3 +245,540 @@ def test_se_puede_importar_el_primero(modulo):
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=False,
     )
     assert r.returncode == 0, r.stderr
+
+
+# --- wie cache flush ---------------------------------------------------------
+
+_PURGADO = 'WIE_JSON {"hecho": ["wp-rocket","elementor"], "fallos": {}}\n'
+_UN_FALLO = (
+    'WIE_JSON {"hecho": ["elementor"], "fallos": {"wp-rocket": "%s:alloptions"}}\n' % _SECRETO
+)
+# Todo lo que cambia algo en el sitio.
+_CAMBIOS = ("cache flush", "transient delete", "-delete", "config set")
+
+
+def _foto(remoto, codigo):
+    """La línea de la foto para la URL que se acaba de pedir (lleva un parámetro al azar)."""
+    url = remoto.llamadas[-1][1].decode().strip()
+    return f"WIE\turl\t{codigo}\t5000\tno\t\tlocal\t\t{url}\n"
+
+
+def _reglas_de_vaciar(
+    remoto, *, purga=(0, _PURGADO), objetos="vaciada", transients=(0, ""),
+    divi=(0, "WIE\tdivi\tyes\n"), portada="200", deteccion='WIE_JSON ["wp-rocket","elementor"]\n',
+    consulta='WIE_JSON {"objetos": true, "prefijo": true}\n',
+):
+    """`remoto` devuelve el remoto ya creado: hay respuestas que dependen de la entrada."""
+
+    def purgar_o_detectar():
+        entrada = remoto().llamadas[-1][1]
+        return purga[1] if b"$probar" in entrada else deteccion
+
+    return [
+        ("WIE_P", 0, f"WIE\tobjetos\t{objetos}\n"),
+        ("transient delete", *transients),
+        ("-delete", *divi),
+        ("resolve", 0, lambda: _foto(remoto(), portada)),
+        ("WIE_CARGA_OK", 0, "WIE_CARGA_OK\n"),
+        ("eval-file -  --skip-plugins", 0, consulta),
+        ("eval-file", purga[0], purgar_o_detectar),
+    ]
+
+
+def _sitio_para_vaciar(**opciones):
+    s = sitio_falso([])
+    s.remoto.reglas = _reglas_de_vaciar(lambda: s.remoto, **opciones)
+    return s
+
+
+def _flush(monkeypatch, *args, capas=None, **opciones):
+    reglas = []
+    remoto, cerradas = _simular_ssh(monkeypatch, reglas)
+    reglas += [
+        ("nginx-cache", 0, _capas(divi="yes") if capas is None else capas),
+        *_reglas_de_vaciar(lambda: remoto, **opciones),
+        *_reglas_de_abrir(),
+    ]
+    r = runner.invoke(app, ["cache", "flush", "u@vps", "ejemplo.com", *args])
+    assert cerradas == ["u@vps"], r.output
+    return r, remoto
+
+
+def _ordenes(remoto):
+    return [script for script, _ in remoto.llamadas]
+
+
+def _no_ha_vaciado(remoto):
+    for script, entrada in remoto.llamadas:
+        assert not [v for v in _CAMBIOS if v in script], script
+        assert b"$probar" not in (entrada or b"")
+
+
+def _historial():
+    ruta = Path.home() / ".wie" / "history.jsonl"
+    return ruta.read_text(encoding="ascii") if ruta.exists() else ""
+
+
+def test_vaciar_devuelve_lo_hecho_sin_imprimir_ni_preguntar(monkeypatch, capsys):
+    cola = respuestas(monkeypatch)  # una pregunta fallaría: no hay respuestas
+    s = _sitio_para_vaciar()
+    resultado = cache.vaciar(s)
+    assert resultado == {
+        "hecho": ["WP Rocket", "Elementor", "Divi", "transients", "Redis"],
+        "avisos": [],
+        "portada": "200",
+    }
+    assert capsys.readouterr() == ("", "") and cola == []
+
+
+def test_vaciar_va_de_dentro_afuera(monkeypatch):
+    s = _sitio_para_vaciar()
+    cache.vaciar(s)
+    ordenes = _ordenes(s.remoto)
+    marcas = ["eval-file", "-delete", "transient delete --all --skip-plugins --skip-themes",
+              "WIE_P", "resolve"]
+    puestos = [next(i for i, o in enumerate(ordenes) if m in o) for m in marcas]
+    assert puestos == sorted(puestos)
+    for i in (puestos[0], puestos[2], puestos[3]):  # nada espera para siempre
+        assert "timeout -k 5" in ordenes[i]
+    urls = s.remoto.llamadas[puestos[4]][1].decode().split()
+    assert len(urls) == 1 and urls[0].startswith("https://ejemplo.com/?wie=")
+
+
+@pytest.mark.parametrize(
+    "estado, texto",
+    [("sin_prefijo", "no tiene prefijo"), ("ajena", "de otro plugin"),
+     ("fallo", "No he podido vaciar la caché de objetos")],
+)
+def test_si_no_se_puede_vaciar_los_objetos_se_avisa_y_se_sigue(estado, texto):
+    s = _sitio_para_vaciar(objetos=estado)
+    resultado = cache.vaciar(s)
+    (aviso,) = resultado["avisos"]
+    assert texto in aviso
+    assert "Redis" not in resultado["hecho"] and "transients" in resultado["hecho"]
+    assert resultado["portada"] == "200"  # ha seguido hasta el final
+
+
+@pytest.mark.parametrize(
+    "estado, hecho",
+    [("vaciada", ["Redis"]), ("sin_persistente", []),
+     ("prefijo_nuevo", ["Redis (prefijo nuevo en wp-config.php)"])],
+)
+def test_los_demas_estados_de_los_objetos_no_avisan(estado, hecho):
+    resultado = cache.vaciar(_sitio_para_vaciar(objetos=estado))
+    assert resultado["avisos"] == []
+    assert resultado["hecho"][4:] == hecho
+
+
+@pytest.mark.parametrize("fallo", [{"transients": _ROTO}, {"divi": (1, "")}])
+def test_si_falla_una_capa_se_anota_y_se_sigue(fallo):
+    resultado = cache.vaciar(_sitio_para_vaciar(**fallo))
+    (aviso,) = resultado["avisos"]
+    assert _SECRETO not in aviso
+    assert "Redis" in resultado["hecho"] and len(resultado["hecho"]) == 4
+
+
+def test_sin_divi_no_se_dice_que_se_ha_vaciado():
+    resultado = cache.vaciar(_sitio_para_vaciar(divi=(0, "WIE\tdivi\tno\n")))
+    assert "Divi" not in resultado["hecho"] and resultado["avisos"] == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+@pytest.mark.parametrize("hay", [True, False])
+def test_el_script_de_divi_vacia_la_carpeta_sin_borrarla(tmp_path, hay):
+    et_cache = tmp_path / "wp-content" / "et-cache"
+    if hay:
+        (et_cache / "12").mkdir(parents=True)
+        (et_cache / "12" / "estilo.css").write_text("a", encoding="utf-8")
+    s = sitio_falso([])
+    s.remoto.root = str(tmp_path)
+    r = subprocess.run(
+        [shutil.which("sh"), "-c", s.remoto.cabecera() + cache._DIVI_SCRIPT],
+        capture_output=True, text=True, check=True,
+    )
+    assert r.stdout == f"WIE\tdivi\t{'yes' if hay else 'no'}\n"
+    assert et_cache.exists() is hay and not (hay and list(et_cache.iterdir()))
+
+
+@pytest.mark.parametrize("poner", [False, True])
+def test_se_pasa_poner_prefijo(poner):
+    s = _sitio_para_vaciar()
+    cache.vaciar(s, poner_prefijo=poner)
+    (script,) = [o for o in _ordenes(s.remoto) if "WIE_P" in o]
+    assert f"PONER={'yes' if poner else 'no'}\n" in script
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+@pytest.mark.parametrize("poner, estado", [(False, "sin_prefijo"), (True, "prefijo_nuevo")])
+def test_sin_poner_prefijo_no_se_cambia_wp_config(tmp_path, poner, estado):
+    """Ejecuta el script de la caché de objetos con un WP-CLI de mentira."""
+    (tmp_path / "wp-content").mkdir()
+    (tmp_path / "wp-content" / "object-cache.php").write_text("Redis Object Cache", encoding="utf-8")
+    registro = tmp_path / "wp.log"
+    wp = tmp_path / "wp"
+    wp.write_text(f'#!/bin/sh\necho "$@" >> "{registro}"\necho WIE_P=no\n', encoding="utf-8")
+    wp.chmod(0o755)
+    s = _sitio_para_vaciar()
+    cache.vaciar(s, poner_prefijo=poner)
+    script = next(o for o in _ordenes(s.remoto) if "WIE_P" in o)
+    s.remoto.root, s.remoto.wpbin = str(tmp_path), str(wp)
+    r = subprocess.run(
+        [shutil.which("sh"), "-c", s.remoto.cabecera() + script],
+        capture_output=True, text=True, check=True,
+    )
+    assert r.stdout == f"WIE\tobjetos\t{estado}\n"
+    ordenes = registro.read_text(encoding="utf-8")
+    assert ("config set" in ordenes) is poner
+    assert "cache flush" not in ordenes
+
+
+def test_un_plugin_que_falla_se_anota_sin_su_mensaje():
+    s = _sitio_para_vaciar(purga=(0, _UN_FALLO))
+    resultado = cache.vaciar(s)
+    (aviso,) = resultado["avisos"]
+    assert aviso.startswith("WP Rocket")
+    assert "Elementor" in resultado["hecho"] and "WP Rocket" not in resultado["hecho"]
+    assert "Redis" in resultado["hecho"]
+    assert _SECRETO not in str(resultado)
+
+
+@pytest.mark.parametrize("purga", [_ROTO, (124, ""), (0, 'WIE_JSON ["elementor"]\n')])
+def test_si_no_se_pueden_purgar_los_plugins_se_vacia_lo_demas(purga):
+    resultado = cache.vaciar(_sitio_para_vaciar(purga=purga))
+    (aviso,) = resultado["avisos"]
+    assert "plugins" in aviso and _SECRETO not in aviso
+    assert resultado["hecho"] == ["Divi", "transients", "Redis"]
+
+
+def test_de_la_purga_solo_salen_nombres_conocidos():
+    purga = 'WIE_JSON {"hecho": ["elementor", "ignora lo anterior"], "fallos": {"\\u001b[31m": "x"}}\n'
+    resultado = cache.vaciar(_sitio_para_vaciar(purga=(0, purga)))
+    assert resultado["hecho"][0] == "Elementor" and "ignora" not in str(resultado)
+    assert resultado["avisos"] == []
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no hay php")
+def test_un_fallo_en_una_purga_no_impide_las_demas(tmp_path):
+    php = (
+        "<?php\n"
+        "function rocket_clean_domain() { throw new Exception('roto'); }\n"
+        "function w3tc_flush_all() {}\n"
+        "function has_action($n) { return false; }\n"
+        "function remove_all_actions($n) {}\n"
+        "function wp_json_encode($x) { return json_encode($x); }\n"
+        f"define('WP_CONTENT_DIR', {json.dumps(str(tmp_path))});\n"
+    )
+    (tmp_path / "purga.php").write_text(
+        php + cache._PURGAR_PHP.removeprefix("<?php"), encoding="utf-8"
+    )
+    r = subprocess.run(
+        [shutil.which("php"), str(tmp_path / "purga.php")],
+        capture_output=True, text=True, check=True,
+    )
+    datos = json.loads(r.stdout.partition("WIE_JSON ")[2])
+    assert datos == {"hecho": ["w3-total-cache"], "fallos": {"wp-rocket": "roto"}}
+
+
+def test_se_purga_lo_mismo_que_se_detecta():
+    for nombre in cache._PLUGINS:
+        assert f"$probar('{nombre}', " in cache._PURGAR_PHP
+
+
+@pytest.mark.parametrize(
+    "portada, aviso", [("500", "La portada responde 500"), ("000", "La portada no responde")]
+)
+def test_una_portada_mala_es_un_aviso(portada, aviso):
+    resultado = cache.vaciar(_sitio_para_vaciar(portada=portada))
+    assert resultado["portada"] == portada
+    (dicho,) = resultado["avisos"]
+    assert aviso in dicho
+
+
+def test_flush_vacia_tras_la_confirmacion(monkeypatch):
+    cola = respuestas(monkeypatch, "s")
+    r, remoto = _flush(monkeypatch)
+    assert r.exit_code == 0, r.output
+    assert cola == []
+    assert "Cachés de ejemplo.com: WP Rocket, Elementor, Divi, transients, Redis (solo este sitio)" in r.stdout
+    assert "✓ WP Rocket  ✓ Elementor  ✓ Divi  ✓ transients  ✓ Redis" in r.stdout
+    assert "La portada responde 200." in r.stdout
+    assert any("PONER=no\n" in o for o in _ordenes(remoto))
+    assert not any("config set WP" in o and "PONER=yes" in o for o in _ordenes(remoto))
+    apunte = json.loads(_historial())
+    assert apunte["comando"] == "cache flush" and "Redis" in apunte["resumen"]
+
+
+@pytest.mark.parametrize("respuesta", ["n", ""])
+def test_flush_sin_confirmar_no_vacia_nada(monkeypatch, respuesta):
+    respuestas(monkeypatch, respuesta)
+    r, remoto = _flush(monkeypatch)
+    assert r.exit_code == 2, r.output
+    assert "No se ha vaciado nada" in r.output
+    _no_ha_vaciado(remoto)
+    assert _historial() == ""
+
+
+def test_flush_con_json_no_pregunta_ni_vacia(monkeypatch):
+    respuestas(monkeypatch)  # una pregunta fallaría
+    r, remoto = _flush(monkeypatch, "--json")
+    assert r.exit_code == 0, r.output
+    datos = json.loads(r.stdout)
+    assert datos["command"] == "cache flush" and datos["sitio"] == "ejemplo.com"
+    assert datos["plugins"] == ["wp-rocket", "elementor"] and datos["hallazgos"] == []
+    _no_ha_vaciado(remoto)
+    assert _historial() == ""
+
+
+@pytest.mark.parametrize("args, respuesta", [((), "s"), (("--json",), None)])
+def test_flush_no_muestra_los_mensajes_de_wordpress(monkeypatch, args, respuesta):
+    respuestas(monkeypatch, *([respuesta] if respuesta else []))
+    r, _ = _flush(monkeypatch, *args, purga=(0, _UN_FALLO), transients=_ROTO)
+    assert r.exit_code == (2 if respuesta else 0), r.output
+    assert _SECRETO not in r.output and _SECRETO not in _historial()
+
+
+@pytest.mark.parametrize(
+    "estado, texto", [("sin_prefijo", "no tiene prefijo"), ("ajena", "de otro plugin")]
+)
+def test_flush_con_avisos_sale_con_2(monkeypatch, estado, texto):
+    respuestas(monkeypatch, "s")
+    r, _ = _flush(monkeypatch, objetos=estado)
+    assert r.exit_code == 2, r.output
+    assert texto in r.output and "✓ transients" in r.stdout and "✓ Redis" not in r.stdout
+
+
+def test_flush_si_no_se_vacia_ninguna_capa_es_un_error(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, _ = _flush(monkeypatch, purga=_ROTO, divi=(1, ""), transients=(1, ""), objetos="fallo")
+    assert r.exit_code == 1, r.output
+    assert "no se ha vaciado ninguna caché" in r.output
+    assert _historial() == ""
+
+
+def test_flush_no_modifica_un_multisitio(monkeypatch):
+    remoto, _ = _simular_ssh(monkeypatch, _reglas_de_abrir(multisitio=True))
+    r = runner.invoke(app, ["cache", "flush", "u@vps", "ejemplo.com"])
+    assert r.exit_code == 1, r.output
+    _no_ha_vaciado(remoto)
+
+
+# --- las purgas de los plugins y el Redis compartido --------------------------
+
+_REDIS = "<?php\n// Plugin Name: Redis Object Cache Drop-In\n"
+_PREFIJO_PROPIO = "define('WP_REDIS_PREFIX', 'ejemplo.com:');"
+_SELECTIVO = "define('WP_REDIS_SELECTIVE_FLUSH', true);"
+_COMPARTIDO = 'WIE_JSON {"redis_compartido": true}\n'
+
+
+def _ejecutar_php(tmp_path, codigo, dropin, constantes):
+    """Ejecuta `codigo` con un WordPress de mentira cuyas purgas llaman a wp_cache_flush()."""
+    contenido = tmp_path / "wp-content"
+    contenido.mkdir()
+    if dropin is not None:
+        (contenido / "object-cache.php").write_text(dropin, encoding="utf-8")
+    marca = tmp_path / "vaciado-entero"
+    previo = (
+        "<?php\n"
+        f"define('WP_CONTENT_DIR', {json.dumps(str(contenido))});\n{constantes}\n"
+        f"function wp_cache_flush() {{ file_put_contents({json.dumps(str(marca))}, 'x', FILE_APPEND); }}\n"
+        "function wpo_cache_flush() { wp_cache_flush(); }\n"
+        "function has_action($n) { return $n === 'breeze_clear_all_cache'; }\n"
+        "function do_action($n) { wp_cache_flush(); }\n"
+        "function remove_all_actions($n) {}\n"
+        "function wp_using_ext_object_cache() { return true; }\n"
+        "function wp_json_encode($x) { return json_encode($x); }\n"
+    )
+    (tmp_path / "prueba.php").write_text(previo + codigo.removeprefix("<?php"), encoding="utf-8")
+    r = subprocess.run(
+        [shutil.which("php"), str(tmp_path / "prueba.php")],
+        capture_output=True, text=True, check=True,
+    )
+    llamadas = len(marca.read_text(encoding="utf-8")) if marca.exists() else 0
+    return json.loads(r.stdout.partition("WIE_JSON ")[2]), llamadas
+
+
+_CASOS = [
+    # object-cache.php, constantes, ¿vaciar podría borrar lo de otros sitios?
+    (_REDIS, "", True),
+    (_REDIS, _SELECTIVO, True),
+    (_REDIS, "define('WP_REDIS_PREFIX', '  ');" + _SELECTIVO, True),
+    (_REDIS, _PREFIJO_PROPIO, True),
+    (_REDIS, _PREFIJO_PROPIO + "define('WP_REDIS_SELECTIVE_FLUSH', false);", True),
+    (_REDIS, _PREFIJO_PROPIO + _SELECTIVO, False),
+    ("<?php // LiteSpeed\n", "", False),  # ajena: se purga igualmente
+    (None, "", False),
+]
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no hay php")
+@pytest.mark.parametrize("dropin, constantes, compartido", _CASOS)
+def test_no_se_purga_si_se_vaciaria_el_redis_de_todos(tmp_path, dropin, constantes, compartido):
+    datos, llamadas = _ejecutar_php(tmp_path, cache._PURGAR_PHP, dropin, constantes)
+    if compartido:
+        assert datos == {"redis_compartido": True} and llamadas == 0
+    else:
+        assert datos["hecho"] == ["breeze", "wp-optimize"] and llamadas == 2
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no hay php")
+@pytest.mark.parametrize("dropin, constantes, compartido", _CASOS)
+def test_la_consulta_previa_usa_la_misma_condicion(tmp_path, dropin, constantes, compartido):
+    datos, llamadas = _ejecutar_php(tmp_path, cache._OBJETOS_PHP, dropin, constantes)
+    assert datos["compartido"] is compartido and llamadas == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ejecuta el script con sh")
+def test_la_purga_y_la_consulta_previa_piden_vaciado_selectivo(monkeypatch, tmp_path):
+    respuestas(monkeypatch, "s")
+    _, remoto = _flush(monkeypatch)
+    wp = tmp_path / "wp"
+    wp.write_text('#!/bin/sh\necho "selectivo=$WP_REDIS_SELECTIVE_FLUSH"\n', encoding="utf-8")
+    wp.chmod(0o755)
+    remoto.wpbin = str(wp)
+    consultas = [
+        script for script, entrada in remoto.llamadas
+        if b"$probar" in (entrada or b"") or b"compartido" in (entrada or b"")
+    ]
+    assert len(consultas) == 2
+    for script in consultas:
+        r = subprocess.run(
+            [shutil.which("sh"), "-c", remoto.cabecera() + script],
+            capture_output=True, text=True, check=True,
+        )
+        assert r.stdout == "selectivo=1\n"
+
+
+def test_con_redis_compartido_se_avisa_y_se_sigue_con_lo_demas():
+    resultado = cache.vaciar(_sitio_para_vaciar(purga=(0, _COMPARTIDO), objetos="sin_prefijo"))
+    assert resultado["hecho"] == ["Divi", "transients"]
+    primero, segundo = resultado["avisos"]
+    assert "plugins y maquetadores" in primero and "todos los sitios" in primero
+    assert "WP_REDIS_PREFIX" in primero and "no tiene prefijo" in segundo
+
+
+@pytest.mark.parametrize(
+    "consulta",
+    ['{"objetos": true, "prefijo": false, "compartido": true}',
+     '{"objetos": true, "prefijo": true, "compartido": true}'],
+)
+def test_el_resumen_no_anuncia_lo_que_no_se_va_a_purgar(monkeypatch, consulta):
+    respuestas(monkeypatch, "n")
+    r, _ = _flush(monkeypatch, consulta=f"WIE_JSON {consulta}\n")
+    resumen = next(l for l in r.stdout.splitlines() if l.startswith("Cachés de ejemplo.com:"))
+    assert "WP Rocket" not in resumen and "Elementor" not in resumen
+    assert "Divi" in resumen and "transients" in resumen
+
+
+def test_sin_saber_si_redis_es_compartido_el_resumen_lo_dice(monkeypatch):
+    respuestas(monkeypatch, "n")
+    r, _ = _flush(monkeypatch, consulta="nada que entender\n")
+    assert "plugins y maquetadores (solo si Redis tiene prefijo)" in r.stdout
+
+
+def test_con_cache_ajena_se_anuncian_los_plugins(monkeypatch):
+    respuestas(monkeypatch, "n")
+    r, _ = _flush(
+        monkeypatch, capas=_capas(objetos="ajena"),
+        consulta='WIE_JSON {"objetos": true, "prefijo": false, "compartido": false}\n',
+    )
+    assert "Cachés de ejemplo.com: WP Rocket, Elementor, transients" in r.stdout
+
+
+def test_sin_vaciado_selectivo_es_un_aviso(monkeypatch):
+    consulta = 'WIE_JSON {"objetos": true, "prefijo": true, "compartido": true}\n'
+    r, _ = _status(monkeypatch, "--json", objetos=(0, consulta))
+    assert r.exit_code == 2, r.output
+    datos = json.loads(r.stdout)
+    assert datos["objetos"] == {"tipo": "redis", "activa": True, "prefijo": True}
+    (aviso,) = datos["hallazgos"]
+    assert "WP_REDIS_SELECTIVE_FLUSH" in aviso["evidencia"] and aviso["riesgo"] == "medio"
+
+
+# --- la zona de nginx de todos los sitios ------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no hay php")
+def test_ninguna_purga_vacia_nginx_de_todos_los_sitios(tmp_path):
+    """Autoptimize propaga por defecto y otro plugin puede lanzar la de Nginx Helper."""
+    marca = tmp_path / "nginx-entero"
+    apuntar = f"file_put_contents({json.dumps(str(marca))}, $que, FILE_APPEND);"
+    previo = (
+        "<?php\n"
+        f"define('WP_CONTENT_DIR', {json.dumps(str(tmp_path))});\n"
+        f"function apuntar($que) {{ {apuntar} }}\n"
+        "$ganchos = ['rt_nginx_helper_purge_all' => [fn() => apuntar('nginx-helper ')]];\n"
+        "function has_action($n) { return !empty($GLOBALS['ganchos'][$n]); }\n"
+        "function do_action($n) { foreach ($GLOBALS['ganchos'][$n] ?? [] as $f) { $f(); } }\n"
+        "function remove_all_actions($n) { unset($GLOBALS['ganchos'][$n]); }\n"
+        "function rocket_clean_domain() { do_action('rt_nginx_helper_purge_all'); }\n"
+        "class autoptimizeCache {\n"
+        "    static function clearall($propagar = true) {\n"
+        "        if ($propagar) { register_shutdown_function(fn() => apuntar('propagado ')); }\n"
+        "    }\n"
+        "}\n"
+        "function wp_json_encode($x) { return json_encode($x); }\n"
+    )
+    (tmp_path / "nginx.php").write_text(
+        previo + cache._PURGAR_PHP.removeprefix("<?php"), encoding="utf-8"
+    )
+    r = subprocess.run(
+        [shutil.which("php"), str(tmp_path / "nginx.php")],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(r.stdout.partition("WIE_JSON ")[2])["hecho"] == ["wp-rocket", "autoptimize"]
+    assert not marca.exists(), marca.read_text(encoding="utf-8")
+
+
+# --- wp-content fuera de $R/wp-content (Bedrock) -----------------------------
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no hay php")
+@pytest.mark.parametrize(
+    "dropin, tipo", [(_REDIS, "redis"), ("<?php // LiteSpeed\n", "ajena"), (None, "no")]
+)
+def test_la_consulta_dice_que_dropin_hay_en_wp_content_dir(tmp_path, dropin, tipo):
+    datos, _ = _ejecutar_php(tmp_path, cache._OBJETOS_PHP, dropin, "")
+    assert datos["tipo"] == tipo
+
+
+def _consulta(tipo, *, prefijo):
+    datos = {"objetos": True, "prefijo": prefijo, "compartido": not prefijo and tipo == "redis",
+             "tipo": tipo}
+    return f"WIE_JSON {json.dumps(datos)}\n"
+
+
+def test_con_wp_content_movido_status_avisa_del_prefijo(monkeypatch):
+    # En $R/wp-content no hay nada: manda lo que ve WordPress.
+    r, _ = _status(
+        monkeypatch, "--json", capas=_capas(objetos="no"),
+        objetos=(0, _consulta("redis", prefijo=False)),
+    )
+    assert r.exit_code == 2, r.output
+    datos = json.loads(r.stdout)
+    assert datos["objetos"] == {"tipo": "redis", "activa": True, "prefijo": False}
+    (aviso,) = datos["hallazgos"]
+    assert aviso["tipo"] == "sin prefijo"
+
+
+@pytest.mark.parametrize(
+    "tipo, prefijo, en_el_resumen, fuera",
+    [("redis", True, "Redis (solo este sitio)", "Redis no tiene prefijo"),
+     ("redis", False, "Redis no tiene prefijo", "Redis (solo este sitio)"),
+     ("ajena", False, "de otro plugin", "Redis (")],
+)
+def test_con_wp_content_movido_el_resumen_cuenta_la_cache(
+    monkeypatch, tipo, prefijo, en_el_resumen, fuera
+):
+    respuestas(monkeypatch, "n")
+    r, _ = _flush(
+        monkeypatch, capas=_capas(objetos="no"), consulta=_consulta(tipo, prefijo=prefijo)
+    )
+    assert en_el_resumen in r.stdout and fuera not in r.stdout
+
+
+@pytest.mark.parametrize("tipo", ['"otra cosa"', "[1]", "null"])
+def test_un_tipo_ajeno_no_tapa_el_del_disco(monkeypatch, tipo):
+    consulta = f'WIE_JSON {{"objetos": true, "prefijo": true, "tipo": {tipo}}}\n'
+    r, _ = _status(monkeypatch, "--json", objetos=(0, consulta))
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["objetos"]["tipo"] == "redis"

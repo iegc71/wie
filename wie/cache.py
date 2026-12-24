@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 import typer
 
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
-from wie.cli import _texto_echo, app
+from wie.cli import _aviso_echo, _error_echo, _exito_echo, _texto_echo, app
 from wie import finding, snapshot  # módulos: pueden estar aún a medio importar
-from wie.importar import _parse_claves
+from wie.importar import _WP_RAPIDO, _parse_claves, _si, _vaciar_objetos
 from wie.importar import _ImportarError as WieError  # una sola clase de error
 
 if TYPE_CHECKING:
@@ -56,17 +56,93 @@ $hay = [
 echo 'WIE_JSON ' . wp_json_encode(array_keys(array_filter($hay))) . "\n";
 """
 
-_PLUGINS = (
-    "wp-rocket", "wp-super-cache", "w3-total-cache", "litespeed-cache", "wp-fastest-cache",
-    "cache-enabler", "sg-cachepress", "breeze", "wp-optimize", "hummingbird", "autoptimize",
-    "elementor",
+# Los únicos nombres que se aceptan de la respuesta del servidor, y cómo se muestran.
+_PLUGINS = {
+    "wp-rocket": "WP Rocket",
+    "wp-super-cache": "WP Super Cache",
+    "w3-total-cache": "W3 Total Cache",
+    "litespeed-cache": "LiteSpeed Cache",
+    "wp-fastest-cache": "WP Fastest Cache",
+    "cache-enabler": "Cache Enabler",
+    "sg-cachepress": "SG Optimizer",
+    "breeze": "Breeze",
+    "wp-optimize": "WP-Optimize",
+    "hummingbird": "Hummingbird",
+    "autoptimize": "Autoptimize",
+    "elementor": "Elementor",
+}
+
+# Redis Object Cache vacía la base entera, con las de todos los sitios, salvo que haya
+# prefijo y vaciado selectivo, y varias purgas de plugins (WP-Optimize, Breeze,
+# SiteGround, Elementor) acaban en `wp_cache_flush()`. Deja el resultado en $compartido.
+_COMPARTIDO_PHP = r"""
+$dropin = WP_CONTENT_DIR . '/object-cache.php';
+$compartido = is_file($dropin)
+    && strpos((string) file_get_contents($dropin), 'Redis Object Cache') !== false
+    && !(defined('WP_REDIS_PREFIX') && trim((string) WP_REDIS_PREFIX) !== ''
+        && defined('WP_REDIS_SELECTIVE_FLUSH') && WP_REDIS_SELECTIVE_FLUSH);
+"""
+
+# Cada purga se llama solo si existe. Un fallo en una no impide las demás.
+# `rt_nginx_helper_purge_all` (Nginx Helper) vacía la zona de nginx de TODOS los sitios:
+# se le quitan los ganchos, y a Autoptimize se le pide que no la propague.
+_PURGAR_PHP = "<?php" + _COMPARTIDO_PHP + r"""
+if ($compartido) {
+    echo 'WIE_JSON ' . wp_json_encode(['redis_compartido' => true]) . "\n";
+    return;
+}
+remove_all_actions('rt_nginx_helper_purge_all');
+$hecho = []; $mal = [];
+$probar = function ($nombre, $hay, $hacer) use (&$hecho, &$mal) {
+    if (!$hay) { return; }
+    try { $hacer(); $hecho[] = $nombre; } catch (\Throwable $e) { $mal[$nombre] = $e->getMessage(); }
+};
+$probar('wp-rocket', function_exists('rocket_clean_domain'), fn() => rocket_clean_domain());
+$probar('wp-super-cache', function_exists('wp_cache_clear_cache'), fn() => wp_cache_clear_cache());
+$probar('w3-total-cache', function_exists('w3tc_flush_all'), fn() => w3tc_flush_all());
+$probar('litespeed-cache', has_action('litespeed_purge_all'), fn() => do_action('litespeed_purge_all'));
+$probar('wp-fastest-cache', function_exists('wpfc_clear_all_cache'), fn() => wpfc_clear_all_cache(true));
+$probar('cache-enabler', has_action('cache_enabler_clear_complete_cache'), fn() => do_action('cache_enabler_clear_complete_cache'));
+$probar('sg-cachepress', function_exists('sg_cachepress_purge_everything'), fn() => sg_cachepress_purge_everything());
+$probar('breeze', has_action('breeze_clear_all_cache'), fn() => do_action('breeze_clear_all_cache'));
+$probar('wp-optimize', function_exists('wpo_cache_flush'), fn() => wpo_cache_flush());
+$probar('hummingbird', has_action('wphb_clear_page_cache'), fn() => do_action('wphb_clear_page_cache'));
+$probar('autoptimize', class_exists('autoptimizeCache'), fn() => autoptimizeCache::clearall(false));
+$probar('elementor', class_exists('\Elementor\Plugin'), fn() => \Elementor\Plugin::$instance->files_manager->clear_cache());
+echo 'WIE_JSON ' . wp_json_encode(['hecho' => $hecho, 'fallos' => (object) $mal]) . "\n";
+"""
+
+# La línea «yes» solo sale si se ha podido borrar.
+_DIVI_SCRIPT = r"""
+D="$R/wp-content/et-cache"
+[ -d "$D" ] || { printf 'WIE\tdivi\tno\n'; exit 0; }
+find "$D" -mindepth 1 -delete && printf 'WIE\tdivi\tyes\n'
+"""
+
+_SIN_PURGAR = (
+    "No he vaciado las cachés de plugins y maquetadores: algunos vaciarían el Redis de todos "
+    "los sitios, porque este no tiene un prefijo propio con vaciado selectivo. Pon "
+    "WP_REDIS_PREFIX y WP_REDIS_SELECTIVE_FLUSH en su wp-config.php."
 )
 
+# Lo que se avisa cuando `_vaciar_objetos` no ha podido vaciar.
+_SIN_VACIAR = {
+    "sin_prefijo": "Redis no tiene prefijo: no he vaciado la caché de objetos, porque vaciaría "
+    "las de otros sitios. Pon un WP_REDIS_PREFIX propio en su wp-config.php.",
+    "ajena": "La caché de objetos es de otro plugin (object-cache.php): no la he vaciado. "
+    "Vacíala desde ese plugin.",
+    "fallo": "No he podido vaciar la caché de objetos: comprueba en el servidor que Redis "
+    "responde y que WordPress carga.",
+}
+
 # Solo sí o no: el prefijo puede salir de una clave secreta.
-_OBJETOS_PHP = r"""<?php
+_OBJETOS_PHP = "<?php" + _COMPARTIDO_PHP + r"""
 echo 'WIE_JSON ' . wp_json_encode([
     'objetos' => (bool) wp_using_ext_object_cache(),
-    'prefijo' => defined('WP_REDIS_PREFIX') && WP_REDIS_PREFIX !== '',
+    'prefijo' => defined('WP_REDIS_PREFIX') && trim((string) WP_REDIS_PREFIX) !== '',
+    'compartido' => $compartido,
+    'tipo' => !is_file($dropin) ? 'no'
+        : (strpos((string) file_get_contents($dropin), 'Redis Object Cache') !== false ? 'redis' : 'ajena'),
 ]) . "\n";
 """
 
@@ -91,6 +167,8 @@ def _php(s: Sitio, codigo: str, *, plugins: bool = False):
     def run(orden: str, *, entrada: bytes | None = None):
         nonlocal fallo_de_la_orden
         try:
+            # Con esto, Redis Object Cache solo vacía las claves de este sitio.
+            orden = "export WP_REDIS_SELECTIVE_FLUSH=1\n" + orden
             return snapshot._wp(s, orden, entrada=entrada)
         except WieError as exc:
             fallo_de_la_orden = exc
@@ -110,6 +188,11 @@ def estado(s: Sitio) -> tuple[dict, list[finding.Hallazgo]]:
 
     Lo que no se pueda saber queda en None; una capa que falla no tapa las demás.
     """
+    return _mirar(s)[:2]
+
+
+def _mirar(s: Sitio) -> tuple[dict, list[finding.Hallazgo], bool | None]:
+    """Como `estado`, más si purgar los plugins vaciaría el Redis de otros sitios."""
     script = f"D={shlex.quote(s.dominio)}\n" + _CAPAS_SCRIPT
     claves = _parse_claves(s.remoto.ok(script, "mirar las cachés"))
     if not {"objetos", "divi", "nginx", "paginas_redis"} <= claves.keys():
@@ -117,13 +200,17 @@ def estado(s: Sitio) -> tuple[dict, list[finding.Hallazgo]]:
     hallazgos: list[finding.Hallazgo] = []
 
     tipo = _TIPOS.get(claves["objetos"], "otra")
-    activa = prefijo = None
+    activa = prefijo = compartido = None
     try:
         datos = _php(s, _OBJETOS_PHP)
     except WieError:
         datos = None
     if isinstance(datos, dict):
+        # Lo que ve WordPress manda: wp-content puede no estar en $R/wp-content.
+        if datos.get("tipo") in ("no", "redis", "ajena"):
+            tipo = _TIPOS[datos["tipo"]]
         activa, prefijo = bool(datos.get("objetos")), bool(datos.get("prefijo"))
+        compartido = bool(datos.get("compartido")) or (tipo == "redis" and not prefijo)
     if tipo == "redis" and prefijo is False:
         hallazgos.append(finding.Hallazgo(
             recurso="Redis",
@@ -144,6 +231,16 @@ def estado(s: Sitio) -> tuple[dict, list[finding.Hallazgo]]:
             riesgo="medio",
             recomendacion="Mira en el servidor por qué no carga: "
             "`wp eval 'echo 1;' --skip-plugins --skip-themes`.",
+        ))
+    elif compartido and prefijo:
+        hallazgos.append(finding.Hallazgo(
+            recurso="Redis",
+            tipo="sin vaciado selectivo",
+            evidencia="WP_REDIS_SELECTIVE_FLUSH no está activado: vaciar la caché de este sitio "
+            "vaciaría las de otros",
+            confianza="confirmado",
+            riesgo="medio",
+            recomendacion="Pon WP_REDIS_SELECTIVE_FLUSH a true en su wp-config.php.",
         ))
 
     try:
@@ -170,7 +267,111 @@ def estado(s: Sitio) -> tuple[dict, list[finding.Hallazgo]]:
         "nginx": claves["nginx"] == "yes",
         "paginas_redis": claves["paginas_redis"] == "yes",
     }
-    return capas, hallazgos
+    return capas, hallazgos, compartido
+
+
+def _purgar_plugins(s: Sitio, hecho: list[str], avisos: list[str]) -> None:
+    """Los mensajes de cada fallo se descartan: pueden llevar el prefijo de Redis."""
+    try:
+        datos = _php(s, _PURGAR_PHP, plugins=True)
+        if isinstance(datos, dict) and datos.get("redis_compartido") is True:
+            avisos.append(_SIN_PURGAR)
+            return
+        if not (
+            isinstance(datos, dict)
+            and isinstance(datos.get("hecho"), list)
+            and isinstance(datos.get("fallos"), dict)
+        ):
+            raise WieError("WordPress no respondió como se esperaba.")
+    except WieError as exc:
+        avisos.append(f"No he podido vaciar las cachés de plugins y maquetadores: {exc}")
+        return
+    for nombre, visible in _PLUGINS.items():
+        if nombre in datos["fallos"]:
+            avisos.append(f"{visible} ha fallado al vaciar su caché: vacíala desde WordPress.")
+        elif nombre in datos["hecho"]:
+            hecho.append(visible)
+
+
+def vaciar(s: Sitio, poner_prefijo: bool = False) -> dict:
+    """Vacía las cachés de WordPress de ese sitio, de dentro afuera, y pide la portada.
+
+    No pregunta. Una capa que falla se apunta en `avisos` y se sigue. Devuelve
+    `hecho`, `avisos` y `portada` (su código HTTP; vacío si no se pudo pedir).
+    `poner_prefijo` solo si las tablas se han cambiado por debajo de WordPress.
+    """
+    hecho: list[str] = []
+    avisos: list[str] = []
+    _purgar_plugins(s, hecho, avisos)
+
+    try:
+        divi = _parse_claves(s.remoto.run(_DIVI_SCRIPT).stdout).get("divi")
+    except WieError:
+        divi = None
+    if divi == "yes":
+        hecho.append("Divi")
+    elif divi != "no":
+        avisos.append(
+            "No he podido vaciar la caché de Divi (wp-content/et-cache): revisa sus permisos."
+        )
+
+    try:
+        r = snapshot._wp(s, f"wpx transient delete --all {_WP_RAPIDO}")
+        borrados = r.returncode == 0
+    except WieError:
+        borrados = False
+    if borrados:
+        hecho.append("transients")
+    else:
+        avisos.append("No he podido borrar los transients: comprueba que WordPress carga.")
+
+    # Con límite: un object-cache.php en bucle no contesta nunca.
+    remoto = SimpleNamespace(run=lambda script: snapshot._wp(s, script))
+    try:
+        objetos = _vaciar_objetos(remoto, s.dominio, poner_prefijo)
+    except WieError:
+        objetos = "fallo"
+    if objetos == "vaciada":
+        hecho.append("Redis")
+    elif objetos == "prefijo_nuevo":
+        hecho.append("Redis (prefijo nuevo en wp-config.php)")
+    elif objetos != "sin_persistente":
+        avisos.append(_SIN_VACIAR.get(objetos, _SIN_VACIAR["fallo"]))
+
+    paginas = snapshot.tomar(s, [f"{snapshot._casa(s)}/"]).paginas
+    portada = paginas[0].codigo if paginas else ""
+    if not portada:
+        avisos.append("No he podido pedir la portada: mírala en el navegador.")
+    elif portada == "000":
+        avisos.append("La portada no responde: mírala en el navegador.")
+    elif portada[0] not in "23":
+        avisos.append(f"La portada responde {portada}: mírala en el navegador.")
+    return {"hecho": hecho, "avisos": avisos, "portada": portada}
+
+
+def _a_vaciar(capas: dict, compartido: bool | None) -> list[str]:
+    """Lo que `flush` va a intentar vaciar, para el resumen."""
+    plugins = capas["plugins"]
+    objetos = capas["objetos"]
+    if compartido:
+        lista = []
+    elif compartido is None and objetos["tipo"] == "redis":
+        lista = ["plugins y maquetadores (solo si Redis tiene prefijo)"]
+    elif plugins is None:
+        lista = ["plugins y maquetadores (sin comprobar)"]
+    else:
+        lista = [_PLUGINS[n] for n in plugins]
+    if capas["divi"]:
+        lista.append("Divi")
+    lista.append("transients")
+    if objetos["tipo"] == "redis" and not compartido:
+        cual = "solo este sitio" if objetos["prefijo"] else "solo si tiene prefijo"
+        lista.append(f"Redis ({cual})")
+    return lista
+
+
+def _para_json(hallazgos: list[finding.Hallazgo]) -> list[dict]:
+    return [{clave: finding.limpio(valor) for clave, valor in asdict(h).items()} for h in hallazgos]
 
 
 def _mostrar_capas(dominio: str, capas: dict) -> None:
@@ -211,12 +412,57 @@ def estado_command(
     ) as s:
         capas, hallazgos = estado(s)
         if as_json:
-            limpios = [
-                {clave: finding.limpio(valor) for clave, valor in asdict(h).items()}
-                for h in hallazgos
-            ]
-            _session().emitir("cache status", sitio=s.dominio, **capas, hallazgos=limpios)
+            _session().emitir(
+                "cache status", sitio=s.dominio, **capas, hallazgos=_para_json(hallazgos)
+            )
         else:
             _mostrar_capas(s.dominio, capas)
             finding.mostrar(hallazgos)
         raise typer.Exit(code=finding.codigo(hallazgos))
+
+
+@cache_app.command("flush")
+def vaciar_command(
+    servidor: str = typer.Argument(None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."),
+    sitio: str = typer.Argument(None, help="Dominio del sitio; si falta, se pregunta."),
+    identity: Path = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
+    port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
+    as_json: bool = typer.Option(False, "--json", help="Salida JSON; no vacía nada."),
+) -> None:
+    """Vacía las cachés de WordPress de un solo sitio, con confirmación."""
+    with _session().abrir_sitio(
+        servidor, sitio, identity, port,
+        comando="cache flush", as_json=as_json, escribe=not as_json,
+    ) as s:
+        capas, hallazgos, compartido = _mirar(s)
+        if as_json:
+            _session().emitir(
+                "cache flush", sitio=s.dominio, **capas, hallazgos=_para_json(hallazgos)
+            )
+            raise typer.Exit(code=finding.codigo(hallazgos))
+        _texto_echo(f"Cachés de {finding.limpio(s.dominio)}: {', '.join(_a_vaciar(capas, compartido))}")
+        if capas["objetos"]["tipo"] == "otra":
+            _aviso_echo("La caché de objetos es de otro plugin: wie no la vacía.")
+        if compartido:
+            _aviso_echo(
+                "Las cachés de plugins y maquetadores no se vacían: vaciarían el Redis de todos "
+                "los sitios."
+            )
+        finding.mostrar(hallazgos)
+        if not _si("¿Vaciarlas? [s/n]"):
+            _aviso_echo("Cancelado. No se ha vaciado nada.")
+            raise typer.Exit(code=2)
+
+        resultado = vaciar(s)
+        hecho, avisos, portada = resultado["hecho"], resultado["avisos"], resultado["portada"]
+        if hecho:
+            _exito_echo("  ".join(f"✓ {nombre}" for nombre in hecho))
+            _session().anotar(s, "cache flush", f"vaciadas: {', '.join(hecho)}")
+        for aviso in avisos:
+            _aviso_echo(aviso)
+        if portada[:1] in ("2", "3"):
+            _texto_echo(f"La portada responde {portada}.")
+        if not hecho:
+            _error_echo("Error: no se ha vaciado ninguna caché. Mira los avisos y vuelve a intentarlo.")
+            raise typer.Exit(code=1)
+        raise typer.Exit(code=2 if avisos else 0)

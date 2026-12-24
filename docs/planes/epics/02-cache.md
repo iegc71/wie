@@ -90,11 +90,16 @@ La portada responde 200.
 
 ### 1. Plugins de caché y maquetadores
 
-`s.php(_PURGAR_PHP, plugins=True)`. Probado con WP-CLI 2.12.0 y 3.0.1:
+`s.php(_PURGAR_PHP, plugins=True)`, con `export WP_REDIS_SELECTIVE_FLUSH=1` delante de la orden.
+
+**Varias de estas purgas llaman a `wp_cache_flush()`** (WP-Optimize, Breeze, SG Optimizer), y Redis Object Cache entonces vacía la base entera salvo que haya prefijo y vaciado selectivo. Por eso, antes de llamar a nada, el PHP mira si el Redis quedaría compartido (`_COMPARTIDO_PHP` en `wie/cache.py`): si `object-cache.php` es de Redis Object Cache y falta el prefijo (con `trim`) o la constante, no se purga **ningún** plugin (Elementor también dispara la purga de Breeze), se avisa y se sigue con las demás capas. Con la caché de objetos de otro plugin, se purga igualmente.
+
+El bloque de abajo es la parte de purga, que va después de esa comprobación:
 
 ```php
 <?php
 // Cada purga se llama solo si existe. Un fallo en una no impide las demás.
+remove_all_actions('rt_nginx_helper_purge_all');   // vaciaría la zona de nginx de todos los sitios
 $hecho = []; $mal = [];
 $probar = function ($nombre, $hay, $hacer) use (&$hecho, &$mal) {
     if (!$hay) { return; }
@@ -110,7 +115,7 @@ $probar('sg-cachepress', function_exists('sg_cachepress_purge_everything'), fn()
 $probar('breeze', has_action('breeze_clear_all_cache'), fn() => do_action('breeze_clear_all_cache'));
 $probar('wp-optimize', function_exists('wpo_cache_flush'), fn() => wpo_cache_flush());
 $probar('hummingbird', has_action('wphb_clear_page_cache'), fn() => do_action('wphb_clear_page_cache'));
-$probar('autoptimize', class_exists('autoptimizeCache'), fn() => autoptimizeCache::clearall());
+$probar('autoptimize', class_exists('autoptimizeCache'), fn() => autoptimizeCache::clearall(false));   // sin false propaga a la caché de página
 $probar('elementor', class_exists('\Elementor\Plugin'), fn() => \Elementor\Plugin::$instance->files_manager->clear_cache());
 echo 'WIE_JSON ' . wp_json_encode(['hecho' => $hecho, 'fallos' => (object) $mal]) . "\n";
 ```
@@ -126,13 +131,13 @@ wpx transient delete --all --skip-plugins --skip-themes
 
 La caché de objetos, **siempre** con `_vaciar_objetos(s.remoto, s.dominio, poner_prefijo)` de `wie/importar.py` (guía 01, ya hecha): mira si es de Redis Object Cache y si tiene prefijo, y solo entonces vacía. Devuelve `sin_persistente`, `vaciada`, `prefijo_nuevo`, `sin_prefijo`, `ajena` o `fallo`; las tres últimas van a `avisos`. No ejecutes `wpx cache flush` por tu cuenta.
 
-Para `status`, si hay prefijo sale de:
+Para `status`, el PHP devuelve además el tipo de `object-cache.php` visto en `WP_CONTENT_DIR` (`no`, `redis` o `ajena`; ver `_OBJETOS_PHP` en `wie/cache.py`): la carpeta puede no ser `$R/wp-content`. El tipo mirado en disco solo vale si WordPress no responde. Si hay prefijo sale de:
 
 ```php
 <?php
 echo 'WIE_JSON ' . wp_json_encode([
     'objetos' => (bool) wp_using_ext_object_cache(),
-    'prefijo' => defined('WP_REDIS_PREFIX') && WP_REDIS_PREFIX !== '',   // solo sí o no: puede salir de una clave secreta
+    'prefijo' => defined('WP_REDIS_PREFIX') && trim((string) WP_REDIS_PREFIX) !== '',   // solo sí o no: puede salir de una clave secreta
 ]) . "\n";
 ```
 
@@ -243,9 +248,9 @@ uv run --no-project pytest -q tests/test_cache.py
 
 **`vaciar_caches`** (`wie/servidor/wie_salva.py`) corre en el VPS solo con la biblioteca estándar y no puede importar nada de `wie`. Escribe lo mismo en Python:
 
-1. Sin `wp-content/object-cache.php`: `wp(sitio, "cache", "flush")`, como ahora.
+1. El drop-in es `WP_CONTENT_DIR/object-cache.php` (pregúntalo con `wp eval`), no siempre `wp-content/`. Si no está y se sabe cuál es la carpeta: `wp(sitio, "cache", "flush")`. Si no se sabe cuál es y tampoco está en `wp-content/`: no vacía; `log` con el motivo.
 2. Si el fichero no contiene `Redis Object Cache`: no vacía; `log` con el motivo.
-3. Si lo contiene: el mismo `eval` de `_vaciar_objetos`. Con `WIE_P=si`, vacía; con `WIE_P=no`, `config set WP_REDIS_PREFIX <dominio>: --type=constant`; con otra cosa, no vacía y lo apunta.
+3. Si lo contiene: el mismo `eval` de `_vaciar_objetos`, con `trim` sobre el prefijo. Con `WIE_P=si`, vacía; con `WIE_P=no`, `config set WP_REDIS_PREFIX <dominio>: --type=constant`; con otra cosa, no vacía y lo apunta.
 4. Páginas de nginx: recorre la carpeta, lee los primeros 2.000 bytes de cada fichero y compara con la misma expresión.
 5. Páginas en Redis, solo si el vhost incluye `common/redis-php`: `redis-cli --scan --pattern …`, filtra con la expresión y `unlink`.
 

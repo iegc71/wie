@@ -706,7 +706,8 @@ def test_vaciar_objetos_solo_vacia_cuando_es_seguro(tmp_path, dropin, wie_p, pon
     wp = tmp_path / "wp"
     wp.write_text(
         "#!/bin/sh\nshift\n"
-        f'if [ "$1" = eval ]; then echo "Aviso de un plugin"; echo "WIE_P={wie_p}"; exit 0; fi\n'
+        f'if [ "$1" = eval ]; then echo "Aviso de un plugin"; echo "WIE_P={wie_p}"; '
+        f'echo "WIE_C="{shlex.quote(str(tmp_path / "wp-content"))}; exit 0; fi\n'
         f'echo "$WP_REDIS_SELECTIVE_FLUSH $*" >> {shlex.quote(str(registro))}\n'
     )
     wp.chmod(0o755)
@@ -722,6 +723,78 @@ def test_vaciar_objetos_solo_vacia_cuando_es_seguro(tmp_path, dropin, wie_p, pon
         assert ordenes == []
     else:
         assert len(ordenes) == 1 and ordenes[0].startswith(f"1 {hace}")
+
+
+def _vaciar_con_php(tmp_path, constantes, *, contenido="wp-content", dropin="Redis Object Cache",
+                    carga=True, poner=False):
+    """Como el anterior, pero el PHP del script se ejecuta de verdad.
+
+    `contenido` es el WP_CONTENT_DIR, relativo a la raíz; con `carga=False`
+    WordPress no arranca.
+    """
+    carpeta = tmp_path / contenido
+    carpeta.mkdir()
+    if dropin:
+        (carpeta / "object-cache.php").write_text(f"<?php\n// {dropin}\n")
+    wordpress = tmp_path / "wordpress.php"
+    wordpress.write_text(f"<?php\ndefine('WP_CONTENT_DIR', '{carpeta}');\n{constantes}\n")
+    arranque = f"require '{wordpress}';" if carga else "exit(255);"
+    registro = tmp_path / "ordenes"
+    wp = tmp_path / "wp"
+    wp.write_text(
+        "#!/bin/sh\nshift\n"
+        f'if [ "$1" = eval ]; then exec {shlex.quote(shutil.which("php"))} -r "{arranque}$2"; fi\n'
+        f'echo "$*" >> {shlex.quote(str(registro))}\n'
+    )
+    wp.chmod(0o755)
+    remoto = _RemotoLocal("u@vps", [])
+    remoto.root, remoto.wpbin = str(tmp_path), str(wp)
+    estado = im._vaciar_objetos(remoto, "destino.com", poner_prefijo=poner)
+    return estado, registro.read_text().splitlines() if registro.exists() else []
+
+
+_CON_PHP = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("php") is None, reason="necesita sh y php"
+)
+_SELECTIVO = "define('WP_REDIS_SELECTIVE_FLUSH', true);"
+
+
+@_CON_PHP
+@pytest.mark.parametrize("prefijo, poner, estado, hace", [
+    ("", False, "sin_prefijo", None),
+    ("  ", False, "sin_prefijo", None),  # el plugin lo recorta y vaciaría todo
+    (" \t\n", False, "sin_prefijo", None),
+    ("  ", True, "prefijo_nuevo", "config set WP_REDIS_PREFIX destino.com:"),
+    ("destino.com:", False, "vaciada", "cache flush"),
+])
+def test_un_prefijo_en_blanco_no_cuenta(tmp_path, prefijo, poner, estado, hace):
+    constantes = f'define("WP_REDIS_PREFIX", "{prefijo}");' + _SELECTIVO
+    dado, ordenes = _vaciar_con_php(tmp_path, constantes, poner=poner)
+    assert dado == estado
+    assert ordenes == [] if hace is None else len(ordenes) == 1 and ordenes[0].startswith(hace)
+
+
+@_CON_PHP
+@pytest.mark.parametrize("dropin, estado", [
+    ("Redis Object Cache", "sin_prefijo"), ("LiteSpeed", "ajena"),
+])
+def test_el_dropin_se_busca_en_wp_content_dir(tmp_path, dropin, estado):
+    """Bedrock y otros mueven wp-content: en $R/wp-content no hay nada."""
+    dado, ordenes = _vaciar_con_php(tmp_path, "", contenido="app", dropin=dropin)
+    assert dado == estado and ordenes == []
+
+
+@_CON_PHP
+def test_sin_dropin_en_wp_content_dir_se_vacia(tmp_path):
+    dado, ordenes = _vaciar_con_php(tmp_path, "", contenido="app", dropin=None)
+    assert dado == "sin_persistente"
+    assert len(ordenes) == 1 and ordenes[0].startswith("cache flush")
+
+
+@_CON_PHP
+def test_sin_saber_donde_esta_wp_content_no_se_vacia(tmp_path):
+    dado, ordenes = _vaciar_con_php(tmp_path, "", contenido="app", carga=False)
+    assert dado == "fallo" and ordenes == []
 
 
 def test_vaciar_objetos_sin_respuesta_es_fallo():
