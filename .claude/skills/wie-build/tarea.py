@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ RAIZ = Path(__file__).resolve().parents[3]
 FICHERO = RAIZ / "docs/planes/tasks.json"
 TODOS = "uv run --no-project pytest -q"
 TROZOS = 4
+PYTEST = re.compile(r"uv run --no-project pytest -q( tests/\w+\.py)*")  # solo ficheros enteros
 
 
 def salir(mensaje: str):
@@ -78,11 +80,11 @@ def empezar(tarea: dict, tareas: list[dict], por_id: dict) -> None:
 
 
 def comprobar(ordenes: list[str]) -> str:
-    """Ejecuta las órdenes a la vez y devuelve los fallos. La suite va en trozos: cada test, una vez."""
+    """Ejecuta las órdenes a la vez y devuelve los fallos. pytest va en trozos: cada test, una vez por orden."""
     bash = shutil.which("bash") or salir("Hace falta bash para ejecutar verify.")
     pasos = []
     for orden in dict.fromkeys(ordenes):
-        if orden != TODOS:
+        if not PYTEST.fullmatch(orden):
             pasos.append((orden, orden, {}))
             continue
         for n in range(TROZOS):
@@ -102,8 +104,10 @@ def comprobar(ordenes: list[str]) -> str:
     fallos = ""
     for (nombre, _, _), r in zip(pasos, resultados):
         final = (r.stdout.strip().splitlines() or [""])[-1]
-        print(f"[{'bien' if r.returncode == 0 else 'FALLA'}] {nombre} · {final}")
-        if r.returncode:
+        # 5 es «ningún test»: normal en un trozo si el fichero tiene menos tests que trozos.
+        bien = r.returncode == 0 or (r.returncode == 5 and "deselected" in final)
+        print(f"[{'bien' if bien else 'FALLA'}] {nombre} · {final}")
+        if not bien:
             fallos += f"\n$ {nombre}\n" + (r.stdout + r.stderr)[-6000:]
     return fallos
 
