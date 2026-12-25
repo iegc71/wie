@@ -459,7 +459,7 @@
       "wie/inspectors/php.py",
       "tests/test_inspector_php.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T4",
