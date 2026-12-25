@@ -27,7 +27,11 @@ _PHP = shutil.which("php")
 
 @pytest.fixture(autouse=True)
 def sin_red(monkeypatch):
-    """wordpress.org no contesta salvo que el test diga otra cosa."""
+    """wordpress.org no contesta salvo que el test diga otra cosa.
+
+    Las vulnerabilidades se prueban en `test_vulnerabilities.py`: aquí no se consultan.
+    """
+    monkeypatch.setattr(wordpress.vulnerabilities, "consultar", lambda tipo, slugs: {})
     pedidas = []
 
     def urlopen(peticion, timeout=None):
@@ -520,11 +524,13 @@ def test_si_la_api_falla_no_se_sabe(monkeypatch, error):
 def test_solo_se_pregunta_por_los_closed_y_por_slugs_validos(tmp_path, sin_red):
     plugins = [
         _plugin("activo"),
-        _plugin("object-cache.php", wporg_status="closed"),
+        _plugin("object-cache.php", status="dropin", wporg_status="closed"),
         _plugin("Mio_2&x=1", wporg_status="closed"),
     ]
     datos = _recoger(tmp_path, plugins=(json.dumps(plugins), "", 0))
-    assert sin_red == [] and wordpress.interpretar(datos, _HOY) == []
+    (h,) = wordpress.interpretar(datos, _HOY)  # que no se ha mirado, no que esté bien
+    assert sin_red == [] and (h.riesgo, h.confianza) == ("info", "desconocido")
+    assert "Mio_2&x=1" in h.evidencia and "object-cache.php" not in h.evidencia
 
 
 # Las sumas que no se pudieron bajar

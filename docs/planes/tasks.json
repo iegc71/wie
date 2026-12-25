@@ -508,7 +508,7 @@
       "wie/inspectors/wordpress.py",
       "tests/test_vulnerabilities.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T6",
