@@ -153,6 +153,11 @@ COMMANDS: list[tuple[str, str, str]] = [
         "wie undo usuario@IP ejemplo.com",
     ),
     (
+        "check",
+        "Dice qué está mal en un sitio y con qué comando se arregla, sin cambiar nada",
+        "wie check usuario@IP ejemplo.com",
+    ),
+    (
         "cache",
         "Cachés de un solo sitio: ver qué capas tiene (status)",
         "wie cache status usuario@IP ejemplo.com",
@@ -1646,3 +1651,4 @@ from wie import sites as _sites  # noqa: E402,F401
 # `wie undo` usa todo lo anterior.
 from wie import undo as _undo  # noqa: E402,F401
 from wie import cache as _cache  # noqa: E402,F401
+from wie import check as _check  # noqa: E402,F401
