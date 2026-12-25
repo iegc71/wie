@@ -483,7 +483,7 @@
       "wie/inspectors/wordpress.py",
       "tests/test_inspector_wordpress.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T5",
