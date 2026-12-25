@@ -533,7 +533,7 @@
       "wie/inspectors/cron.py",
       "tests/test_inspector_db_cron.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T7",
