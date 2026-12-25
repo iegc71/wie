@@ -435,7 +435,7 @@
       "wie/inspectors/server.py",
       "tests/test_inspector_server.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T3",
