@@ -175,7 +175,7 @@ Pide la portada una vez (`tomar(s, [home])`) para calentarla y decir su código.
 `redis-enable`:
 1. Exige `permisos["redis"] == "yes"`. Si no hay Redis, dice cómo instalarlo (`sudo wo stack install --redis`) y para.
 2. Si `object-cache.php` es de otro plugin, para y dice de quién es (`_DROPINS_SCRIPT`).
-3. Si no hay drop-in y su ruta cae fuera de la raíz del sitio, para antes de cambiar nada: no cabría en la copia y `wie undo` dejaría Redis activo sin prefijo.
+3. Si no hay drop-in y su ruta cae fuera de la raíz del sitio, para antes de cambiar nada: no cabría en la copia y `wie undo` dejaría Redis activo sin prefijo. Lo mismo si la caché está activa sin prefijo y la carpeta está fuera de la raíz. Si está activa con prefijo y la carpeta está fuera, sigue, pero avisa antes de preguntar de que, si la prueba falla, `object-cache.php` se borrará sin copia (es el fichero del plugin).
 4. `Copia` de `wp-config.php` y del drop-in (también si no existía).
 5. Si la caché estaba activa sin prefijo, quita el drop-in antes de cambiar nada.
 6. Si faltan: `wpx config set WP_REDIS_PREFIX 'ejemplo.com-a1b2:'` (4 caracteres hexadecimales de un hash de la ruta del sitio: dos WordPress con el mismo dominio no deben compartir claves; un prefijo que ya exista no se toca) y `wpx config set WP_REDIS_SELECTIVE_FLUSH true --raw`.
@@ -187,18 +187,6 @@ Pide la portada una vez (`tomar(s, [home])`) para calentarla y decir su código.
 `wie undo` repone ficheros, no reactiva el plugin: dilo en el resumen. Si WordPress no carga, el prefijo y el estado del plugin no se conocen: no afirmes que no hay, ni escribas el prefijo.
 
 Si una vuelta atrás no se completa, no se apunta como hecha y el comando sale con 1.
-
-### Pendiente de E2-T5 (tercera revisión)
-
-El código ya está en la rama, sin aprobar. Falta corregir en `wie/cache.py`, con tests:
-
-1. Si falla `wp plugin deactivate`, los avisos dicen «desactívalo desde WordPress». Desde el panel el plugin está cargado y su `on_deactivation` hace `flushdb()`: vacía el Redis de todos. Recomienda `wie cache redis-disable` (funciona con el plugin activo y sin drop-in) y avisa de que no se desactive desde el panel.
-2. `redis-enable` con una caché activa con prefijo: un Ctrl+C durante la prueba borra `object-cache.php` sin copia, y un fallo de la prueba también. No quites al interrumpir un drop-in que ya estaba; cópialo antes de borrarlo y, si la prueba falla, quítalo después de `copia.restaurar()` para que la copia no lo reactive.
-3. Si falla `copia.terminar()`, el cambio queda hecho y no se dice. Captúralo, di cómo ha quedado Redis y sigue con `_tras_cambiar`.
-
-Dudas abiertas: el resumen de `wie undo` tras `redis-enable` no dice que el plugin sigue activo; la guía no explica que también se para con la caché activa sin prefijo y la carpeta fuera de la raíz.
-
-En las pruebas sueltas usa un `HOME` temporal: fuera de `conftest.py` se escribe en el `~/.wie` real.
 
 ## Errores que no debes cometer
 

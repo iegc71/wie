@@ -157,6 +157,21 @@ COMMANDS: list[tuple[str, str, str]] = [
         "Cachés de un solo sitio: ver qué capas tiene (status)",
         "wie cache status usuario@IP ejemplo.com",
     ),
+    (
+        "cache",
+        "Vacía las cachés de un solo sitio (flush)",
+        "wie cache flush usuario@IP ejemplo.com",
+    ),
+    (
+        "cache",
+        "Activa la caché de objetos en Redis, con una prueba real (redis-enable)",
+        "wie cache redis-enable usuario@IP ejemplo.com",
+    ),
+    (
+        "cache",
+        "Quita la caché de objetos en Redis (redis-disable)",
+        "wie cache redis-disable usuario@IP ejemplo.com",
+    ),
 ]
 
 # Pasos para preparar a mano el respaldo que luego consume `wie import`:

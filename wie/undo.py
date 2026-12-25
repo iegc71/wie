@@ -1254,6 +1254,13 @@ def _resumir(s: Sitio, copia: Copia, elementos: list[dict]) -> None:
     _secundario_echo(f"Lo que hay ahora no se borra: se aparta en {apartado}.")
     if any(_es_de_root(e) and "nginx" in e["ruta"].split("/")[:-1] for e in elementos):
         _secundario_echo("Se recargará nginx.")
+    if copia.comando == "cache redis-enable":
+        # Desde el panel, con el plugin cargado, desactivarlo hace `flushdb`.
+        _aviso_echo(
+            "`wie undo` no desactiva el plugin redis-cache: puede seguir activo. Para "
+            "quitarlo, `wie cache redis-disable`, no desde el panel de WordPress: vaciaría el "
+            "Redis de todos los sitios."
+        )
     if copia.estado != "hecha":
         _aviso_echo(
             "Aviso: el comando que creó esta copia no terminó: puede que guarde solo una parte "

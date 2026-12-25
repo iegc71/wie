@@ -1227,7 +1227,10 @@ def test_sin_prueba_persistente_se_desactiva_redis_y_se_restaura(monkeypatch, mi
     quitar = max(i for i, o in enumerate(ordenes) if _QUITA in o)
     # Antes de quitarlo se vacían las claves de este sitio.
     assert any(_VACIA_OBJETOS in o for o in ordenes[prueba:quitar])
-    assert quitar < _reposicion(remoto)
+    if mirada == _ACTIVA_CON_PREFIJO:  # se quita después de reponer: la copia lo devolvería
+        assert quitar > _reposicion(remoto)
+    else:
+        assert quitar < _reposicion(remoto)
     assert _historial() == ""
 
 
@@ -1894,3 +1897,194 @@ def test_sh_del_prefijo_solo_sale_si_o_no(casa, tmp_path, constantes, prefijo, s
 def test_la_ayuda_incluye_las_ordenes_de_redis():
     r = runner.invoke(app, ["cache", "--help"])
     assert "redis-enable" in r.output and "redis-disable" in r.output
+
+
+# --- desactivar el plugin nunca se manda al panel ------------------------------
+
+
+@pytest.mark.parametrize("orden, opciones", [
+    ("redis-disable", {"mirada": _ACTIVO, "antes_de": [("plugin deactivate", 1, "")]}),
+    ("redis-disable", {"mirada": _NO_CARGA, "antes_de": [_SIN_VACIADO]}),
+    ("redis-enable", {
+        "persiste": False, "despues": _mirada(plugin="yes"),
+        "antes_de": [("plugin deactivate", 1, "")],
+    }),
+])
+def test_si_el_plugin_sigue_activo_no_se_manda_al_panel(monkeypatch, orden, opciones):
+    # Desde el panel está cargado y su `on_deactivation` hace `flushdb`.
+    respuestas(monkeypatch, "s")
+    r, _ = _redis(monkeypatch, orden, **opciones)
+    assert "`wie cache redis-disable`" in r.output
+    assert "No lo desactives desde el panel de WordPress" in r.output
+    assert "todos los sitios" in r.output
+    for mal in ("desactívalo desde WordPress", "hazlo desde WordPress", "míralo desde WordPress"):
+        assert mal not in r.output
+
+
+def test_redis_disable_funciona_con_el_plugin_activo_y_sin_dropin(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-disable", mirada=_mirada(plugin="yes"))
+    assert r.exit_code == 0, r.output
+    assert _posicion(remoto, _DESACTIVA)
+    assert not [o for o in _ordenes(remoto) if _QUITA in o or _COPIA in o]
+
+
+# --- una caché que ya estaba activa con prefijo --------------------------------
+
+# La orden que copia el segundo elemento: el drop-in, después de wp-config.php.
+_COPIA_DROPIN = 'cp -p "$F" "$B/2"'
+
+
+def test_interrumpir_la_prueba_no_quita_la_cache_que_ya_estaba(monkeypatch):
+    def cortar():
+        raise KeyboardInterrupt
+
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-enable", mirada=_ACTIVA_CON_PREFIJO,
+        antes_de=[("wp_cache_get", 0, cortar)],
+    )
+    assert r.exit_code == 1, r.output
+    assert "interrumpido" in r.output and "sigue activa" in r.output
+    assert "He desactivado la caché" not in r.output
+    assert not [o for o in _ordenes(remoto) if _QUITA in o]
+    assert _reposicion(remoto)
+
+
+def test_si_falla_la_prueba_el_dropin_que_estaba_se_copia_y_se_quita_al_final(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=_ACTIVA_CON_PREFIJO, persiste=False)
+    assert r.exit_code == 1, r.output
+    ordenes = _ordenes(remoto)
+    prueba = _posicion(remoto, "wp_cache_get")
+    copiar = _posicion(remoto, _COPIA_DROPIN)
+    assert _PROPIO in ordenes[copiar]
+    reponer = max(i for i, o in enumerate(ordenes) if 'poner "$B/' in o)
+    # Con la copia hecha se quita antes de reponer, y otra vez después.
+    antes, despues = [i for i, o in enumerate(ordenes) if _QUITA in o]
+    assert prueba < copiar < antes < reponer < despues
+    assert "He desactivado la caché de objetos" in r.output
+
+
+def test_si_no_se_puede_copiar_el_dropin_que_estaba_no_se_borra(monkeypatch):
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(
+        monkeypatch, "redis-enable", mirada=_ACTIVA_CON_PREFIJO, persiste=False,
+        antes_de=[(_COPIA_DROPIN, 1, "")],
+    )
+    assert r.exit_code == 1, r.output
+    assert not [o for o in _ordenes(remoto) if _QUITA in o]
+    assert _reposicion(remoto)
+    assert "no pude copiarlo" in r.output and "sigue activa" in r.output
+    assert "He desactivado la caché" not in r.output
+
+
+def test_fuera_de_la_raiz_se_quita_y_se_dice_como_recuperarlo(monkeypatch):
+    respuestas(monkeypatch, "s")
+    mirada = _mirada("redis", prefijo="yes", plugin="yes", dropin=None)
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=mirada, persiste=False)
+    assert r.exit_code == 1, r.output
+    assert _posicion(remoto, _QUITA) > _reposicion(remoto)
+    assert "includes/object-cache.php" in r.output
+
+
+@con_sh_y_php
+def test_sh_sin_persistencia_el_dropin_con_prefijo_queda_quitado_y_copiado(casa, tmp_path):
+    datos, dropin, config = _juguete(casa, tmp_path, dropin=_VIEJO, constantes=_PROPIO_EN_PHP)
+    (datos / "no-persiste").touch()
+    with pytest.raises(WieError, match="He desactivado la caché de objetos"):
+        cache._activar(casa.s, cache._mirar_redis(casa.s))
+    assert not dropin.exists() and config.read_text(encoding="utf-8") == _CONFIG
+    copiados = [
+        p for p in tmp_path.rglob("*")
+        if p.is_file() and p.read_bytes() == _VIEJO.encode()
+    ]
+    assert copiados
+
+
+# --- si la copia no se puede marcar como terminada -----------------------------
+
+
+@pytest.mark.parametrize("fallo", [WieError("falló al apuntar la copia"), KeyboardInterrupt()])
+@pytest.mark.parametrize("orden, mirada, queda", [
+    ("redis-enable", _mirada(), "Redis ha quedado activado"),
+    ("redis-disable", _ACTIVO, "Redis ha quedado quitado"),
+])
+def test_si_no_se_puede_terminar_la_copia_se_dice_como_queda(
+    monkeypatch, orden, mirada, queda, fallo
+):
+    original = cache.undo.Copia._escribir
+
+    def escribir(self, carpeta, datos, **opciones):
+        if datos.get("estado") == "hecha":
+            raise fallo
+        return original(self, carpeta, datos, **opciones)
+
+    monkeypatch.setattr(cache.undo.Copia, "_escribir", escribir)
+    respuestas(monkeypatch, "s")
+    r, remoto = _redis(monkeypatch, orden, mirada=mirada)
+    assert r.exit_code == 2, r.output
+    assert queda in r.output and "no pude marcar la copia como terminada" in r.output
+    assert _posicion(remoto, "transient delete")  # se sigue: caché y comprobación
+    assert "La web no ha empeorado." in r.output
+    assert json.loads(_historial().splitlines()[0])["comando"] == f"cache {orden}"
+
+
+# --- lo que dice `wie undo` y la ayuda -----------------------------------------
+
+
+@pytest.mark.parametrize("comando, dicho", [("cache redis-enable", True), ("update", False)])
+def test_wie_undo_dice_que_el_plugin_sigue_activo(capsys, comando, dicho):
+    s = sitio_falso([])
+    copia = cache.undo.Copia(
+        s, comando, "20261225-120000", s.remoto.root, ruta="/copias/20261225-120000",
+        estado="hecha",
+    )
+    cache.undo._resumir(s, copia, [{"tipo": "fichero", "ruta": "a.php", "existia": True}])
+    salida = " ".join("".join(capsys.readouterr()).split())
+    assert ("no desactiva el plugin redis-cache: puede seguir activo" in salida) is dicho
+    assert ("`wie cache redis-disable`" in salida) is dicho
+
+
+@pytest.mark.parametrize("orden", ["flush", "redis-enable", "redis-disable"])
+def test_wie_help_incluye_las_ordenes_que_cambian_la_cache(orden):
+    ejemplos = [ejemplo for _, _, ejemplo in sys.modules["wie.cli"].COMMANDS]
+    assert any(e.startswith(f"wie cache {orden} ") for e in ejemplos)
+
+
+@con_sh_y_php
+@pytest.mark.parametrize("carpeta_cerrada", [False, True])
+def test_sh_un_dropin_de_solo_lectura_no_impide_reponer_wp_config(
+    casa, tmp_path, carpeta_cerrada
+):
+    if carpeta_cerrada and os.geteuid() == 0:
+        pytest.skip("root borra aunque la carpeta no se deje escribir")
+    # Sin vaciado selectivo: wie lo añade a wp-config.php y luego tiene que quitarlo.
+    datos, dropin, config = _juguete(
+        casa, tmp_path, dropin=_VIEJO, constantes="define('WP_REDIS_PREFIX', 'x:');"
+    )
+    (datos / "no-persiste").touch()
+    (dropin.parent / "plugins" / "redis-cache" / "includes").mkdir(parents=True)
+    dropin.chmod(0o444)
+    dicho = "no pude quitar object-cache.php" if carpeta_cerrada else "He desactivado la caché"
+    if carpeta_cerrada:
+        dropin.parent.chmod(0o555)
+    try:
+        with pytest.raises(WieError, match=dicho):
+            cache._activar(casa.s, cache._mirar_redis(casa.s))
+    finally:
+        dropin.parent.chmod(0o755)
+    assert config.read_text(encoding="utf-8") == _CONFIG
+    assert dropin.exists() is carpeta_cerrada
+    (copia,) = cache.undo.Copia.listar(casa.s)
+    assert copia.estado == "deshecha"
+
+
+@pytest.mark.parametrize("dropin", [None, _PROPIO])
+def test_el_resumen_avisa_si_el_dropin_se_borraria_sin_copia(monkeypatch, dropin):
+    respuestas(monkeypatch, "n")
+    mirada = _mirada("redis", prefijo="yes", plugin="yes", dropin=dropin)
+    r, remoto = _redis(monkeypatch, "redis-enable", mirada=mirada)
+    assert r.exit_code == 2, r.output
+    assert ("se borrará sin copia" in r.output) is (dropin is None)
+    _sin_cambios(remoto)

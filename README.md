@@ -366,13 +366,21 @@ Los comandos que cambian algo enseñan un resumen y preguntan `[s/n]`; con
   cada instalación; uno que ya exista no se toca), instala el plugin Redis Object Cache, copia su
   `object-cache.php` y prueba con datos reales: escribe en un proceso y lee en
   otro. Si la prueba falla, desactiva Redis, deja `wp-config.php` como estaba,
-  desactiva el plugin si lo activó `wie` y sale con código 1. No cambia nada si hay un `object-cache.php` de otro plugin,
-  o si no lo hay y la carpeta de contenido está fuera de la raíz del sitio.
+  desactiva el plugin si lo activó `wie` y sale con código 1. Si la caché ya
+  estaba activa con prefijo, antes de quitar su `object-cache.php` lo copia, y si
+  interrumpes la orden la deja activa. La excepción es la carpeta de contenido
+  fuera de la raíz del sitio: ahí no se puede copiar, así que se borra sin copia
+  y `wie` no puede volver a ponerlo (se avisa antes de preguntar; el fichero es
+  el `includes/object-cache.php` del plugin). No cambia nada si hay un
+  `object-cache.php` de otro plugin, ni si la carpeta de contenido está fuera de
+  la raíz del sitio y habría que poner el `object-cache.php` (porque no lo hay o
+  porque la caché está activa sin prefijo).
 - **`redis-disable`** vacía las claves de este sitio, borra `object-cache.php` y
   desactiva el plugin. No borra las constantes de `wp-config.php`.
 
 `wie` no usa `wp redis enable` ni `wp redis disable`: vacían el Redis de todos
-los sitios del servidor.
+los sitios del servidor. Por lo mismo, no desactives el plugin Redis Object
+Cache desde el panel de WordPress: usa `wie cache redis-disable`.
 
 Los dos últimos comparan la web antes y después: si ha empeorado, ofrecen
 volver atrás. Luego, `wie undo` repone los ficheros, pero no activa ni

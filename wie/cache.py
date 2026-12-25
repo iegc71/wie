@@ -203,6 +203,11 @@ _SIN_REDIS = (
     "repite: con WordOps, `sudo wo stack install --redis`."
 )
 
+# Desde el panel el plugin está cargado y, al desactivarlo, hace `flushdb`.
+_NO_DESDE_EL_PANEL = (
+    "No lo desactives desde el panel de WordPress: vaciaría el Redis de todos los sitios."
+)
+
 
 def _session():
     """`wie.session`, al usarlo: importa `salva`, que puede estar a medio cargar arriba."""
@@ -613,19 +618,51 @@ def _volver_atras(
 
     Dice si ha vuelto atrás del todo y qué ha quedado.
     """
+    # El drop-in que ya estaba sigue puesto: se copia, se quita para reponer lo demás y
+    # se vuelve a quitar después, para que la copia no lo deje puesto.
+    ya_estaba = quitar and not _se_pone_el_dropin(claves)
     quitada = True
+    sin_copia = ""
     if quitar:  # antes de reponer: el prefijo sigue puesto y se vacía solo este sitio
         _vaciar_sitio_en_redis(s)
-        quitada = _dropin(s, claves, _QUITAR_DROPIN_SCRIPT)
+        if not ya_estaba:
+            quitada = _dropin(s, claves, _QUITAR_DROPIN_SCRIPT)
+        elif "dropin" in claves:
+            try:
+                elemento = copia.fichero(claves["dropin"])
+            except WieError as exc:
+                sin_copia = _session()._sanear(str(exc))
+            else:
+                # Reponer wp-config.php no puede depender de que se deje reescribir. Si no
+                # se deja quitar, sigue como estaba y no hay nada suyo que reponer.
+                if not _dropin(s, claves, _QUITAR_DROPIN_SCRIPT):
+                    copia.elementos.remove(elemento)
     error = ""
     try:
         copia.restaurar()
     except WieError as exc:
         error = f"No pude dejar wp-config.php como estaba: {exc} Usa `wie undo`."
-    # Si el drop-in estaba en la copia, reponerla ya lo ha quitado.
-    repuesto = not error and any(e["ruta"] == claves.get("dropin") for e in copia.elementos)
+    if ya_estaba and not sin_copia:
+        quitada = _dropin(s, claves, _QUITAR_DROPIN_SCRIPT)
+    # Si el drop-in se apuntó como que no existía, reponer la copia ya lo ha quitado.
+    repuesto = (
+        not error
+        and not ya_estaba
+        and any(e["ruta"] == claves.get("dropin") for e in copia.elementos)
+    )
     if error:
         completo, quedo = False, _session()._sanear(error)
+        if ya_estaba and not sin_copia and quitada:
+            quedo += " He desactivado la caché de objetos."
+        elif ya_estaba:
+            quedo += " La caché de objetos sigue activa: quítala con `wie cache redis-disable`."
+    elif sin_copia:
+        completo = False
+        quedo = (
+            "He dejado wp-config.php como estaba, pero no he quitado object-cache.php: no pude "
+            f"copiarlo antes: {sin_copia} La caché de objetos sigue activa: quítala con "
+            "`wie cache redis-disable`."
+        )
     elif repuesto or (quitar and quitada):
         completo = True
         quedo = "He desactivado la caché de objetos y he dejado wp-config.php como estaba."
@@ -637,15 +674,43 @@ def _volver_atras(
         )
     else:
         completo, quedo = True, "He dejado wp-config.php como estaba."
+    if ya_estaba and quitada and "dropin" not in claves:
+        quedo += (
+            " object-cache.php está fuera de la raíz del sitio y no lo he copiado: para volver a "
+            "ponerlo, copia en la carpeta de contenido includes/object-cache.php del plugin "
+            "redis-cache."
+        )
     # Con el drop-in ya quitado.
     if claves["plugin"] != "yes" and not _quitar_plugin(s):
         completo = False
-        quedo += " No pude desactivar el plugin redis-cache, que activé yo: hazlo desde WordPress."
+        quedo += (
+            " No pude desactivar el plugin redis-cache, que activé yo: desactívalo con "
+            f"`wie cache redis-disable`. {_NO_DESDE_EL_PANEL}"
+        )
     return completo, quedo
 
 
-def _activar(s: Sitio, claves: dict[str, str]) -> undo.Copia:
-    """Copia, cambia y prueba con datos reales. Si algo falla, lo deja como estaba."""
+def _terminar(copia: undo.Copia, como: str, avisos: list[str]) -> None:
+    """El cambio ya está hecho: si la copia no se puede marcar, se dice y se sigue."""
+    try:
+        copia.terminar()
+    except (WieError, KeyboardInterrupt) as exc:
+        motivo = (
+            "lo has interrumpido." if isinstance(exc, KeyboardInterrupt)
+            else _session()._sanear(str(exc))
+        )
+        avisos.append(
+            f"Redis ha quedado {como}, pero no pude marcar la copia como terminada: {motivo} "
+            "`wie undo` la dará por incompleta."
+        )
+
+
+def _activar(s: Sitio, claves: dict[str, str], avisos: list[str] | None = None) -> undo.Copia:
+    """Copia, cambia y prueba con datos reales. Si algo falla, lo deja como estaba.
+
+    En `avisos` apunta lo que queda por atender aunque Redis se haya activado.
+    """
+    avisos = [] if avisos is None else avisos
     nuevo = _se_pone_el_dropin(claves)
     copia = undo.Copia.crear(s, "cache redis-enable")
     copia.fichero(s.remoto.cfg)
@@ -686,11 +751,16 @@ def _activar(s: Sitio, claves: dict[str, str]) -> undo.Copia:
         if estado_redis != "persistente":
             raise WieError(f"Redis no guarda datos entre procesos ({detalle})")
     except (WieError, KeyboardInterrupt) as exc:
-        motivo = "lo has interrumpido" if isinstance(exc, KeyboardInterrupt) else str(exc)
-        # Sin llegar a la prueba, una caché con su prefijo que ya estaba no se toca.
-        _, quedo = _volver_atras(s, copia, claves, quitar=nuevo or probado)
+        interrumpido = isinstance(exc, KeyboardInterrupt)
+        motivo = "lo has interrumpido" if interrumpido else str(exc)
+        # Una caché con su prefijo que ya estaba solo se quita si la prueba ha fallado:
+        # ni al interrumpir ni sin haber llegado a probarla.
+        quitar = nuevo or (probado and not interrumpido)
+        _, quedo = _volver_atras(s, copia, claves, quitar=quitar)
+        if interrumpido and not nuevo:
+            quedo += " La caché de objetos sigue activa, como antes."
         raise WieError(f"no he activado Redis: {motivo.rstrip('.')}. {quedo}") from None
-    copia.terminar()
+    _terminar(copia, "activado", avisos)
     return copia
 
 
@@ -725,12 +795,15 @@ def _desactivar(s: Sitio, claves: dict[str, str]) -> tuple[undo.Copia, list[str]
             pass
     if not claves["plugin"]:
         avisos.append(
-            "No sé si el plugin redis-cache sigue activo (WordPress no carga): míralo desde "
-            "WordPress."
+            "No sé si el plugin redis-cache sigue activo (WordPress no carga): cuando cargue, "
+            f"repite `wie cache redis-disable`. {_NO_DESDE_EL_PANEL}"
         )
     elif claves["plugin"] == "yes" and not _quitar_plugin(s):
-        avisos.append("El plugin redis-cache sigue activo: desactívalo desde WordPress.")
-    copia.terminar()
+        avisos.append(
+            "El plugin redis-cache sigue activo: desactívalo con `wie cache redis-disable`. "
+            + _NO_DESDE_EL_PANEL
+        )
+    _terminar(copia, "quitado", avisos)
     return copia, avisos
 
 
@@ -939,13 +1012,21 @@ def activar_redis_command(
             _aviso_echo(
                 "La caché de objetos ya está activa: si la prueba falla, quedará desactivada."
             )
+            if "dropin" not in claves:
+                _aviso_echo(
+                    "La carpeta de contenido está fuera de la raíz del sitio: en ese caso "
+                    "object-cache.php se borrará sin copia, y `wie` no podrá volver a ponerlo."
+                )
         _confirmar("¿Activar Redis? [s/n]")
         antes = snapshot.tomar(s)
-        copia = _activar(s, claves)
+        avisos: list[str] = []
+        copia = _activar(s, claves, avisos)
+        for aviso in avisos:
+            _aviso_echo(aviso)
         _exito_echo("Redis activado: lo escrito en un proceso se lee desde otro.")
         _tras_cambiar(
             s, "cache redis-enable", "Redis activado", antes,
-            lambda: _volver_atras(s, copia, claves, quitar=False), [],
+            lambda: _volver_atras(s, copia, claves, quitar=False), avisos,
         )
 
 
