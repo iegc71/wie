@@ -1,7 +1,8 @@
 """`wie update`: plugins, temas y WordPress.
 
-El comando, por ahora, solo lista lo pendiente. `actualizar_uno` actualiza un
-plugin o un tema y lo repone si la web empeora.
+El comando lista lo pendiente, pregunta qué actualizar y va uno a uno con
+`actualizar_uno`, que repone el plugin o el tema si la web empeora. WordPress
+todavía no se actualiza.
 """
 
 from __future__ import annotations
@@ -18,8 +19,17 @@ from typing import TYPE_CHECKING
 import typer
 
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
-from wie.cli import _aviso_echo, _exito_echo, app
-from wie import finding, importar, inspectors, snapshot, vulnerabilities  # quizá a medio importar
+from wie.cli import (
+    _aviso_echo,
+    _error_echo,
+    _exito_echo,
+    _preguntar,
+    _secundario_echo,
+    _texto_echo,
+    app,
+)
+# Quizá a medio importar.
+from wie import finding, importar, inspectors, snapshot, undo, vulnerabilities
 from wie.importar import _ImportarError as WieError  # una sola clase de error
 
 if TYPE_CHECKING:
@@ -84,6 +94,18 @@ if [ -n "$N" ]; then
 fi
 """
 
+# Lo que ocupan las carpetas que se van a copiar, para decirlo antes de preguntar.
+_MEDIR_SCRIPT = r"""
+P=$(wpx plugin path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
+T=$(wpx theme path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
+mide() {
+  for F in "$2/$3" "$2/$3.php"; do
+    case $F in /*) [ -e "$F" ] || continue;; *) continue;; esac
+    printf 'WIE\tkb%s\t%s\n' "$1" "$(du -sk "$F" | cut -f1)"; return
+  done
+}
+"""
+
 
 @dataclass
 class Pendiente:
@@ -101,6 +123,7 @@ class Resultado:
     estado: str  # "hecho", "repuesto" o "grave" (no se puede dar la web por buena)
     foto: snapshot.Foto  # la última que vale: la de antes para el siguiente
     motivo: str = ""  # por qué no está hecho; ya limpio: se muestra entero, sin recortar
+    en_marcha: bool = False  # la orden no terminó: puede seguir escribiendo en el servidor
 
 
 def _session():
@@ -223,6 +246,30 @@ def pendientes(s: Sitio) -> list[Pendiente]:
     return lista
 
 
+def _activos(s: Sitio) -> set[str]:
+    """Los plugins activos. `WieError` si no se puede saber."""
+    lista = _listado(s, "el estado de los plugins", "plugin list --fields=name,status", "name")
+    return {e["name"] for e in lista if e.get("status") in ("active", "active-network")}
+
+
+def _desactivados(s: Sitio, activos: set[str]) -> str:
+    """Qué plugins de `activos` han dejado de estarlo; "" si ninguno."""
+    try:
+        ahora = _activos(s)
+    except WieError:
+        return "no pude comprobar si los plugins siguen activos"
+    perdidos = ", ".join(finding.limpio(n) for n in sorted(activos - ahora))
+    return f"se ha desactivado: {perdidos}" if perdidos else ""
+
+
+def _exigir_comparable(antes: snapshot.Foto) -> None:
+    if antes.carga and not any(p.codigo[:1] in ("2", "3") for p in antes.paginas):
+        raise WieError(
+            "la web ya no responde antes de actualizar: no habría con qué comparar, así que no "
+            "toco nada. Arréglala primero; `wie check` dice qué pasa."
+        )
+
+
 def _wp_cli_3(s: Sitio) -> bool:
     hecho = inspectors.wordpress._correr(s, f"wpx cli version {importar._WP_RAPIDO}")
     visto = _WP_CLI.search(hecho[1]) if hecho and not hecho[0] else None
@@ -314,7 +361,8 @@ def _cambiar(s: Sitio, p: Pendiente, ruta: str, opciones: str) -> tuple[str, lis
 
 
 def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto) -> Resultado:
-    """Actualiza un plugin o un tema; si falla o la web empeora, repone su carpeta.
+    """Actualiza un plugin o un tema; si falla, la web empeora o se desactiva un plugin
+    que estaba activo, repone su carpeta. Nunca activa ni desactiva nada.
 
     `WieError`: no se ha actualizado nada. Una vez lanzada la orden, siempre
     devuelve un `Resultado`. No termina la copia ni vacía la caché.
@@ -322,13 +370,10 @@ def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot
     slug = pendiente.slug
     if pendiente.tipo not in ("plugin", "theme") or not _NOMBRE.fullmatch(slug) or pendiente.salta:
         raise WieError(f"«{finding.limpio(slug)}» no se puede actualizar así: no toco nada.")
-    if antes.carga and not any(p.codigo[:1] in ("2", "3") for p in antes.paginas):
-        raise WieError(
-            "la web ya no responde antes de actualizar: no habría con qué comparar, así que no "
-            "toco nada. Arréglala primero; `wie check` dice qué pasa."
-        )
+    _exigir_comparable(antes)
     opciones = " --include-vcs" if pendiente.en_git and _wp_cli_3(s) else ""
     ruta = _localizar(s, pendiente)
+    activos = _activos(s)
     elemento = copia.carpeta(ruta)
     try:
         copia.exigir_reponible(elemento)
@@ -347,11 +392,15 @@ def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot
                 "la actualización no terminó (se cortó la conexión o tardó demasiado) y puede "
                 "seguir en marcha en el servidor, así que no repongo encima. Espera unos "
                 f"minutos, mira la web y vuelve atrás con {volver}.",
+                en_marcha=True,
             )
         fallo, nuevas = cambio
         time.sleep(_ESPERA_OPCACHE)
         despues = snapshot.tomar(s, urls)
         peor = snapshot.comparar(antes, despues)
+        # Después de la foto: un plugin puede desactivarse al cargar la web.
+        if apagados := _desactivados(s, activos):
+            peor.append(apagados)
         if not fallo and not peor:
             return Resultado("hecho", despues)
         if nuevas:
@@ -368,7 +417,11 @@ def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot
             )
         time.sleep(_ESPERA_OPCACHE)
         despues = snapshot.tomar(s, urls)
-        if sigue := snapshot.comparar(antes, despues):
+        sigue = snapshot.comparar(antes, despues)
+        if apagados := _desactivados(s, activos):
+            # Reactivarlo ejecutaría su código y escribiría en la base de datos: no se hace solo.
+            sigue.append(f"{apagados} (wie no activa plugins: hazlo desde WordPress)")
+        if sigue:
             return Resultado(
                 "grave", despues,
                 f"{motivo}. He repuesto la versión anterior y sigue mal: {'; '.join(sigue)}. "
@@ -400,6 +453,261 @@ def _mostrar(lista: list[Pendiente]) -> None:
         typer.echo(f" {linea}  {finding.limpio(salta)}".rstrip())
 
 
+def _nombre(p: Pendiente) -> str:
+    if p.tipo == "core":
+        return "WordPress"
+    return finding.limpio(p.slug) + (" (tema)" if p.tipo == "theme" else "")
+
+
+def _elegir(lista: list[Pendiente]) -> list[Pendiente]:
+    """Los elegidos de la tabla; vacío si no se elige ninguno."""
+    while True:
+        try:
+            respuesta = _preguntar(
+                "¿Cuáles? (números, «todos» o vacío para salir)", default="", show_default=False
+            ).strip().lower()
+        except typer.Abort:
+            return []
+        if not respuesta:
+            return []
+        if respuesta == "todos":
+            return list(lista)
+        partes = respuesta.replace(",", " ").split()
+        if partes and all(x.isdecimal() and 1 <= int(x) <= len(lista) for x in partes):
+            return [lista[n - 1] for n in dict.fromkeys(map(int, partes))]
+        _error_echo(f"Error: escribe números del 1 al {len(lista)}, «todos» o nada.")
+
+
+def _cancelar() -> None:
+    _aviso_echo("Cancelado: no se ha cambiado nada.")
+    raise typer.Exit(code=2)
+
+
+def _tamano(s: Sitio, elegidos: list[Pendiente]) -> str:
+    """Lo que ocupan la base de datos y las carpetas elegidas. Solo lectura."""
+    medidor = undo.Copia.crear(s, "update")  # no crea nada: la carpeta nace al guardar
+    tamanos = medidor._tamanos()
+    base = sum(tamanos.get(tabla, 0) for tabla in medidor._tablas_del_sitio())
+    ordenes = "".join(
+        f'mide {i} "${"T" if p.tipo == "theme" else "P"}" {shlex.quote(p.slug)}\n'
+        for i, p in enumerate(elegidos)
+    )
+    hecho = inspectors.wordpress._correr(s, _MEDIR_SCRIPT + ordenes)
+    claves = importar._parse_claves(hecho[1]) if hecho else {}
+    carpetas = [claves.get(f"kb{i}", "") for i in range(len(elegidos))]
+    if not all(kb.isdigit() for kb in carpetas):
+        return "no pude medir cuánto ocupan"
+    return importar._humano(base + 1024 * sum(map(int, carpetas)))
+
+
+def _preparar(
+    s: Sitio, lista: list[Pendiente]
+) -> tuple[list[Pendiente], snapshot.Foto, Copia]:
+    """Elegir, confirmar, foto y copia de la base de datos. En el sitio no cambia nada."""
+    marcados = _elegir(lista)
+    if any(p.tipo == "core" for p in marcados):
+        _aviso_echo("WordPress: wie todavía no lo actualiza; se queda como está.")
+    elegidos = [p for p in marcados if p.tipo != "core" and not p.salta]
+    if not elegidos:
+        _cancelar()
+    # Primero los inactivos, luego los activos y al final los temas.
+    activos = _activos(s)
+    elegidos.sort(key=lambda p: (p.tipo == "theme", p.tipo == "plugin" and p.slug in activos))
+
+    _texto_echo("Se va a actualizar:")
+    for p in elegidos:
+        _texto_echo(f"  {_nombre(p)}: {finding.limpio(p.ahora)} → {finding.limpio(p.nueva)}")
+    carpetas = "1 carpeta" if len(elegidos) == 1 else f"{len(elegidos)} carpetas"
+    _texto_echo(f"Copia: {carpetas} y la base de datos ({_tamano(s, elegidos)}).")
+    _secundario_echo(
+        "Si uno falla repongo su carpeta; eso no deshace sus cambios en la base de datos."
+    )
+    if not importar._si("¿Actualizar? [s/n]"):
+        _cancelar()
+
+    antes = snapshot.tomar(s)
+    _exigir_comparable(antes)
+    copia = undo.Copia.crear(s, "update")
+    _secundario_echo("Guardando la base de datos…")
+    copia.tablas(None)
+    return elegidos, antes, copia
+
+
+def _apuntar(s: Sitio, resultados: list[tuple[Pendiente, Resultado]], extra: str = "") -> None:
+    partes = []
+    for estado, titulo in (("hecho", "actualizados"), ("repuesto", "repuestos"), ("grave", "mal")):
+        suyos = [
+            f"{p.slug} {p.nueva}" if estado == "hecho" else p.slug
+            for p, r in resultados
+            if r.estado == estado
+        ]
+        if suyos:
+            partes.append(f"{titulo}: {', '.join(suyos)}")
+    _session().anotar(s, "update", "; ".join(filter(None, [*partes, extra])))
+
+
+def _recorrer(
+    s: Sitio, copia: Copia, elegidos: list[Pendiente], antes: snapshot.Foto
+) -> tuple[list[tuple[Pendiente, Resultado]], list[Pendiente]]:
+    """Uno a uno hasta el final o hasta uno `grave`. Devuelve (resultados, sin actualizar)."""
+    resultados, sin = [], []
+    foto = antes
+    try:
+        for p in elegidos:
+            try:
+                r = actualizar_uno(s, copia, p, foto)
+            except WieError as exc:  # de este no se ha cambiado nada
+                sin.append(p)
+                _aviso_echo(f"- {_nombre(p)}: sin actualizar. {_session()._sanear(str(exc))}")
+                continue
+            resultados.append((p, r))
+            nueva = f"{_nombre(p)} {finding.limpio(p.nueva)}"
+            if r.estado == "hecho":
+                _exito_echo(f"✓ {nueva}")
+                foto = r.foto
+            elif r.estado == "repuesto":
+                _aviso_echo(f"✗ {nueva}: {r.motivo}. Repuesta la {finding.limpio(p.ahora)}.")
+                foto = r.foto
+            else:
+                _error_echo(f"✗ {nueva}: {r.motivo}")
+                _texto_echo("Paro aquí: no sigo actualizando.")
+                break
+    except KeyboardInterrupt:
+        _apuntar(s, resultados, "interrumpido")
+        _error_echo(f"Interrumpido: no sigo. Para volver atrás: `wie undo {s.dominio}`.")
+        raise typer.Exit(code=1) from None
+    return resultados, sin
+
+
+def _ya_mal(antes: snapshot.Foto) -> list[str]:
+    """Lo que daba error antes de actualizar: eso no se compara."""
+    mal = []
+    for p in antes.paginas:
+        if p.codigo[:1] not in ("2", "3"):
+            mal.append(f"{snapshot._ruta(p.url)} ({finding.limpio(p.codigo)})")
+        elif p.error:
+            mal.append(f'{snapshot._ruta(p.url)} muestra "{finding.limpio(p.error)}"')
+    if antes.carga:
+        mal.append(f"WordPress no cargaba ({finding.limpio(antes.carga)})")
+    return mal
+
+
+def _terminar(copia: Copia) -> None:
+    try:
+        copia.terminar()
+    except WieError as exc:
+        _aviso_echo(f"Aviso: no pude dar la copia por terminada: {_session()._sanear(str(exc))}")
+
+
+def _ofrecer_vuelta(s: Sitio, copia: Copia, antes: snapshot.Foto, en_marcha: bool) -> bool:
+    """Ofrece restaurar la copia entera, tablas incluidas: por defecto, no. True si lo hace."""
+    elementos = copia.contenido()
+    _aviso_echo("Puedes volver atrás del todo: también se deshace lo que había ido bien.")
+    undo._resumir(s, copia, elementos)
+    if en_marcha:
+        _aviso_echo(
+            "La actualización puede seguir en marcha en el servidor: espera unos minutos antes "
+            "de contestar «s», o seguiría escribiendo encima de lo repuesto."
+        )
+    if not importar._si("¿Restaurar la copia? [s/n]"):
+        _aviso_echo(f"No la restauro. Cuando quieras: `wie undo {s.dominio}`.")
+        return False
+    _texto_echo("Restaurando...")
+    try:
+        copia.restaurar()
+    except WieError:
+        if copia.tablas_tocadas:  # WordPress seguiría sirviendo lo de antes de importar
+            try:
+                undo._vaciar_cache(s, tablas=True)
+            except KeyboardInterrupt:  # que no tape por qué no se pudo restaurar
+                _aviso_echo(undo._CACHE_SIN_VACIAR)
+        raise
+    apartado = finding.limpio(copia.apartado)
+    try:
+        _exito_echo(f"Restaurada. Lo que había quedó apartado en {apartado}.")
+        _session().anotar(s, "update", "vuelta atrás completa tras actualizar")
+        undo._vaciar_cache(s, tablas=True)
+        undo._comprobar_web(s, antes)
+    except KeyboardInterrupt:  # ya no hay que repetir nada: solo lo que falta
+        _error_echo(
+            "Interrumpido: la copia ya está restaurada, pero falta vaciar la caché "
+            f"(`wie cache flush {s.dominio}`) y comprobar la web. Lo que había está en {apartado}."
+        )
+        raise typer.Exit(code=1) from None
+    return True
+
+
+def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
+    """Pregunta, actualiza, resume y sale con su código."""
+    try:
+        elegidos, antes, copia = _preparar(s, lista)
+    except KeyboardInterrupt:
+        _aviso_echo("Interrumpido: no se ha actualizado nada.")
+        raise typer.Exit(code=2) from None
+    resultados, sin = _recorrer(s, copia, elegidos, antes)
+    if not resultados:
+        _terminar(copia)
+        _aviso_echo("No se ha actualizado nada.")
+        raise typer.Exit(code=2)
+
+    ultimo = resultados[-1][1]
+    grave = ultimo.estado == "grave"
+    if not ultimo.en_marcha:  # si la orden sigue, la copia se queda «en curso»
+        _terminar(copia)
+    _apuntar(s, resultados)
+
+    atender, peor = False, []
+    try:
+        # Con uno grave no se vacía: las páginas guardadas pueden ser lo único que se ve.
+        if not grave:
+            atender = undo._vaciar_cache(s, tablas=False)
+            despues = snapshot.tomar(s, [p.url for p in antes.paginas])
+            peor = snapshot.comparar(antes, despues)
+    except WieError as exc:
+        atender = True
+        _aviso_echo(f"No pude terminar de comprobar: {_session()._sanear(str(exc))}")
+    except KeyboardInterrupt:
+        _error_echo(
+            "Interrumpido: no he terminado de vaciar la caché ni de comprobar la web. Para "
+            f"volver atrás: `wie undo {s.dominio}`."
+        )
+        raise typer.Exit(code=1) from None
+    for frase in peor:
+        _aviso_echo(f"Ha empeorado: {frase}")
+
+    cuenta = [r.estado for _, r in resultados]
+    partes = [f"Hechos {cuenta.count('hecho')}", f"repuestos {cuenta.count('repuesto')}"]
+    for texto, n in (
+        ("mal", cuenta.count("grave")),
+        ("sin actualizar", len(sin)),
+        ("sin intentar", len(elegidos) - len(resultados) - len(sin)),
+    ):
+        if n:
+            partes.append(f"{texto} {n}")
+    _texto_echo(f"{', '.join(partes)}. Volver atrás: wie undo {s.dominio}")
+    if grave or cuenta.count("repuesto"):
+        _aviso_echo(
+            "Reponer una carpeta no deshace los cambios que hiciera en la base de datos. Suele "
+            "funcionar, pero compruébalo."
+        )
+    if ya := _ya_mal(antes):
+        _aviso_echo(f"Ya fallaba antes de actualizar: {', '.join(ya)}. Mira la web.")
+
+    restaurada = False
+    if grave or peor:
+        try:
+            restaurada = _ofrecer_vuelta(s, copia, antes, ultimo.en_marcha)
+        except KeyboardInterrupt:
+            _error_echo(f"Interrumpido. Repite la vuelta atrás con `wie undo {s.dominio}`.")
+            raise typer.Exit(code=1) from None
+    if grave and not restaurada:
+        _aviso_echo(
+            f"No he vaciado las cachés: cuando la web esté bien, `wie cache flush {s.dominio}`."
+        )
+    mal = sin or peor or ya or atender or any(e != "hecho" for e in cuenta)
+    raise typer.Exit(code=2 if mal else 0)
+
+
 @app.command("update")
 def actualizar_command(
     servidor: str = typer.Argument(None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."),
@@ -408,9 +716,9 @@ def actualizar_command(
     port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
     as_json: bool = typer.Option(False, "--json", help="Salida JSON; no cambia nada."),
 ) -> None:
-    """Lista los plugins, temas y WordPress con versión nueva. No cambia nada."""
+    """Actualiza plugins y temas uno a uno, con confirmación y vuelta atrás."""
     with _session().abrir_sitio(
-        servidor, sitio, identity, port, comando="update", as_json=as_json
+        servidor, sitio, identity, port, comando="update", as_json=as_json, escribe=not as_json
     ) as s:
         lista = pendientes(s)
         if any(p.en_git for p in lista):
@@ -432,3 +740,7 @@ def actualizar_command(
             _exito_echo("Todo al día.")
         else:
             _mostrar(lista)
+            if all(p.salta or p.tipo == "core" for p in lista):
+                _aviso_echo("wie no puede actualizar nada de esto: no se ha cambiado nada.")
+                raise typer.Exit(code=2)
+            _actualizar(s, lista)

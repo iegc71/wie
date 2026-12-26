@@ -3,6 +3,7 @@
 `wp` es un script falso que contesta como WP-CLI.
 """
 
+import contextlib
 import json
 import os
 import shlex
@@ -19,6 +20,8 @@ from typer.testing import CliRunner
 from falsos import sitio_falso  # antes que wie.update
 from test_session import _reglas as _reglas_de_abrir, _simular_ssh
 from test_undo import _Local
+import wie.cache as cache
+import wie.session as session
 import wie.snapshot as snapshot
 import wie.undo as undo
 import wie.update as update
@@ -193,7 +196,7 @@ def test_la_tabla_numera_tambien_lo_que_se_salta(monkeypatch, falso):
 
     r = _wie(monkeypatch, falso)
 
-    assert r.exit_code == 0, r.output
+    assert r.exit_code == 2, r.output
     lineas = r.stdout.splitlines()
     inicio = next(i for i, linea in enumerate(lineas) if linea.lstrip().startswith("#"))
     lineas = lineas[inicio:]  # antes va lo que se dice al abrir el sitio
@@ -267,7 +270,7 @@ def test_un_plugin_que_pide_un_php_mayor_se_marca(monkeypatch, falso):
     assert lista["igual"].salta == lista["sin-dato"].salta == ""
 
     r = _wie(monkeypatch, falso, php_="81")
-    assert r.exit_code == 0, r.output
+    assert r.exit_code == 2, r.output
     assert "exige PHP 8.2 y el sitio usa 8.1: se salta" in r.stdout
 
 
@@ -277,7 +280,7 @@ def test_sin_saber_el_php_se_avisa(monkeypatch, falso, fallo):
 
     r = _wie(monkeypatch, falso, cortar=lambda script: fallo if "BLOQUES=" in script else None)
 
-    assert r.exit_code == 0, r.output
+    assert r.exit_code == 2, r.output
     assert "akismet" in r.stdout and "se salta" not in r.stdout
     assert "PHP" in r.stderr
 
@@ -331,7 +334,7 @@ def test_un_git_en_una_carpeta_superior_solo_avisa(monkeypatch, falso):
     assert [(p.salta, p.en_git) for p in lista] == [("", True), ("", True)]
 
     r = _wie(monkeypatch, falso)
-    assert r.exit_code == 0, r.output
+    assert r.exit_code == 2, r.output
     assert "sin guardar en git" in r.stderr
 
 
@@ -396,7 +399,7 @@ def test_la_salida_va_limpia(monkeypatch, falso, args):
 
     r = _wie(monkeypatch, falso, *args)
 
-    assert r.exit_code == 0, r.output
+    assert r.exit_code == (0 if args else 2), r.output
     assert "\x1b" not in r.stdout and "\\u001b" not in r.stdout
 
 
@@ -468,6 +471,15 @@ case "$1 $2" in
   "cli version") cat "$D/version" ;;
   "plugin path") cat "$D/ruta_plugins" ;;
   "theme path") cat "$D/ruta_temas" ;;
+  "plugin list")  # «apagado» en una carpeta: ese código desactiva akismet
+    if grep -qs apagado "$WEB"/wp-content/plugins/*/a.php; then cat "$D/apagados"
+    else cat "$D/plugins"; fi ;;
+  "theme list") cat "$D/temas" ;;
+  "core check-update") cat "$D/nucleo" ;;
+  "db tables") echo 'wp_options,wp_posts' ;;
+  "db query") printf 'wp_options\t1048576\nwp_posts\t2097152\n' ;;
+  "db export") echo 'INSERT 1;'; echo '-- Dump completed on hoy' ;;
+  "db import") [ ! -e "$D/import_mal" ] || exit 1; cat > "$D/importado" ;;
   "plugin update"|"theme update") X="$WEB/wp-content/${1}s/$3"; . "$D/actualizar" ;;
   "post list") ;;
   "eval-file -") cat >/dev/null; echo 'WIE_JSON []' ;;
@@ -514,6 +526,7 @@ class Web:
         self.dato("ruta_plugins", f"{self.plugins}\n")
         self.dato("ruta_temas", f"{self.temas}\n")
         self.hace(_hace())
+        self.pendientes()
         monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{os.environ['PATH']}")
 
         remoto = _Local("u@vps", [])
@@ -541,6 +554,20 @@ class Web:
 
     def hace(self, texto):
         self.dato("actualizar", texto)
+
+    def pendientes(self, plugins=("akismet", "otro"), temas=("astra",), nucleo=(), inactivos=()):
+        """Lo que WP-CLI dice que hay pendiente; todos activos salvo `inactivos`."""
+        def items(nombres, apagado=()):
+            return json.dumps([
+                _item(n, requires_php="", status="inactive" if n in (*inactivos, *apagado)
+                      else "active")
+                for n in nombres
+            ]) + "\n"
+
+        self.dato("plugins", items(plugins))
+        self.dato("apagados", items(plugins, apagado=("akismet",)))
+        self.dato("temas", items(temas))
+        self.dato("nucleo", json.dumps([{"version": v} for v in nucleo]) + "\n")
 
     def llamadas(self):
         fichero = self.datos / "llamadas"
@@ -991,3 +1018,384 @@ def test_una_carpeta_nueva_se_dice_aunque_haya_que_repetir_por_memoria(web):
              "exit 1\n")
 
     assert "wp-content/plugins/akismet-pro" in web.actualizar().motivo
+
+
+# --- Recorrer los elegidos (E4-T3) -------------------------------------------
+#
+# El comando entero sobre el WordPress de juguete. Abrir el sitio y vaciar las
+# cachés tienen sus propios tests: aquí se sustituyen.
+
+
+@pytest.fixture
+def comando(web, monkeypatch):
+    """Lanza `wie update` sobre `web`; apunta cómo se abrió el sitio y qué se vació."""
+    abierto, vaciados = [], []
+
+    @contextlib.contextmanager
+    def abrir_sitio(*args, **kwargs):
+        abierto.append(kwargs)
+        yield web.s
+
+    def vaciar(s, poner_prefijo=False, **otros):
+        vaciados.append(poner_prefijo)
+        return {"hecho": ["transients"], "avisos": [], "portada": "200"}
+
+    monkeypatch.setattr(session, "abrir_sitio", abrir_sitio)
+    monkeypatch.setattr(cache, "vaciar", vaciar)
+
+    def lanzar(*respuestas, args=()):
+        entrada = "".join(f"{r}\n" for r in respuestas)
+        return runner.invoke(app, ["update", "u@vps", "ejemplo.com", *args], input=entrada)
+
+    return SimpleNamespace(lanzar=lanzar, abierto=abierto, vaciados=vaciados)
+
+
+def _rompe(slug, contenido="rompe"):
+    """Actualiza bien todo menos `slug`, que deja `contenido`."""
+    return (
+        f'C=nueva; [ "$3" != {slug} ] || C={contenido}\n'
+        'echo $C > "$X/a.php"\n'
+        'printf \'[{"name":"%s","status":"Updated"}]\\n\' "$3"\n'
+    )
+
+
+def _actualizados(web):
+    return [linea.split()[2] for linea in web.updates()]
+
+
+def _copias(web):
+    return list((web.casa / "wie-backups").glob("*/manifiesto.json"))
+
+
+def _manifiesto(web):
+    (fichero,) = _copias(web)
+    return json.loads(fichero.read_text())
+
+
+def _historial(tmp_path):
+    fichero = tmp_path / ".wie" / "history.jsonl"
+    if not fichero.exists():
+        return []
+    return [json.loads(linea)["resumen"] for linea in fichero.read_text().splitlines()]
+
+
+def test_todos_bien_actualiza_uno_a_uno_y_termina_la_copia(web, comando, tmp_path):
+    web.pendientes(inactivos=("otro",))
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 0, r.output
+    # Los inactivos primero y los temas al final.
+    assert _actualizados(web) == ["otro", "akismet", "astra"]
+    assert not any("--all" in orden.split() for orden in web.updates())
+    assert "3 carpetas y la base de datos" in r.stdout and "3.0 MB" in r.stdout
+    assert "Hechos 3, repuestos 0" in r.stdout and "wie undo ejemplo.com" in r.stdout
+    manifiesto = _manifiesto(web)
+    assert manifiesto["estado"] == "hecha"
+    assert [e["tipo"] for e in manifiesto["elementos"]] == ["tablas", *["carpeta"] * 3]
+    assert comando.vaciados == [False]
+    assert comando.abierto[0]["escribe"] is True
+    (resumen,) = _historial(tmp_path)
+    assert "akismet 1.1" in resumen and "astra 1.1" in resumen
+
+
+def test_el_segundo_falla_se_repone_y_sigue_con_el_tercero(web, comando, tmp_path):
+    web.hace(_rompe("otro"))
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 2, r.output
+    assert _actualizados(web) == ["akismet", "otro", "astra"]
+    assert (web.leer("akismet"), web.leer("otro"), web.leer("astra", web.temas)) == (
+        "nueva", "vieja", "nueva",
+    )
+    assert "✓ akismet 1.1" in r.stdout and "✗ otro 1.1" in r.stdout
+    assert "Repuesta la 1.0" in r.stdout
+    assert "Hechos 2, repuestos 1" in r.stdout
+    assert "no deshace" in r.stdout.split("Hechos 2")[1]  # la base de datos
+    assert "¿Restaurar" not in r.stdout
+    assert _manifiesto(web)["estado"] == "hecha"
+    assert "repuestos: otro" in _historial(tmp_path)[0]
+
+
+@pytest.mark.parametrize("respuesta", ["n", "", None])
+def test_uno_grave_para_y_ofrece_restaurar(web, comando, respuesta):
+    # Deja un resto fuera de su carpeta: reponerla no basta.
+    web.hace('[ "$3" != otro ] || echo rompe > "$WEB/wp-content/resto.php"\n' + _hace())
+
+    r = comando.lanzar("todos", "s", *([] if respuesta is None else [respuesta]))
+
+    assert r.exit_code == 2, r.output
+    assert _actualizados(web) == ["akismet", "otro"]  # el tercero ni se intenta
+    assert "¿Restaurar la copia?" in r.stdout
+    assert "Se perderá" in r.stdout and "pedidos" in r.stdout
+    assert "sin intentar 1" in r.stdout
+    assert web.leer("akismet") == "nueva" and web.leer("otro") == "vieja"
+    assert not (web.datos / "importado").exists()  # las tablas, solo con un sí
+    assert comando.vaciados == []  # las páginas en caché pueden ser lo único que se ve
+    assert "wie cache flush ejemplo.com" in r.stdout
+    assert _manifiesto(web)["estado"] == "hecha"
+
+
+def test_al_aceptar_se_restaura_la_copia_entera(web, comando, tmp_path):
+    web.hace('[ "$3" != otro ] || echo rompe > "$WEB/wp-content/resto.php"\n' + _hace())
+
+    r = comando.lanzar("todos", "s", "s")
+
+    assert r.exit_code == 2, r.output
+    assert web.leer("akismet") == "vieja" and web.leer("otro") == "vieja"
+    assert "INSERT 1;" in (web.datos / "importado").read_text()
+    assert comando.vaciados == [True]  # tablas cambiadas por debajo de WordPress
+    assert _manifiesto(web)["estado"] == "deshecha"
+    assert "vuelta atrás" in _historial(tmp_path)[-1]
+
+
+def _grave_en_otro(web):
+    web.hace('[ "$3" != otro ] || echo rompe > "$WEB/wp-content/resto.php"\n' + _hace())
+
+
+def _ctrl_c_al_vaciar(monkeypatch):
+    def vaciar(s, poner_prefijo=False, **otros):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cache, "vaciar", vaciar)
+
+
+def test_ctrl_c_tras_restaurar_dice_que_ya_esta_restaurada(web, comando, monkeypatch):
+    _grave_en_otro(web)
+    _ctrl_c_al_vaciar(monkeypatch)
+
+    r = comando.lanzar("todos", "s", "s")
+
+    assert r.exit_code == 1, r.output
+    assert web.leer("akismet") == "vieja" and _manifiesto(web)["estado"] == "deshecha"
+    assert "ya está restaurada" in r.stderr
+    assert "wie cache flush ejemplo.com" in r.stderr and "comprobar la web" in r.stderr
+    # La de la vuelta completa es la que guarda las tablas que había.
+    (volcado,) = (web.casa / "wie-backups").glob("*/vuelta-*/*.sql.gz")
+    assert str(volcado.parent) in r.stderr
+    assert "Repite la vuelta atrás" not in r.output
+
+
+def test_si_restaurar_falla_y_hay_ctrl_c_al_vaciar_no_se_pierde_el_error(
+    web, comando, monkeypatch
+):
+    _grave_en_otro(web)
+    _ctrl_c_al_vaciar(monkeypatch)
+    web.dato("import_mal", "")
+
+    r = comando.lanzar("todos", "s", "s")
+
+    assert isinstance(r.exception, WieError), r.output
+    assert "no pude deshacer las tablas" in str(r.exception)
+    assert undo._CACHE_SIN_VACIAR in r.stdout
+    assert "Repite la vuelta atrás" not in r.output
+
+
+def test_ctrl_c_sin_terminar_de_restaurar_pide_repetirla(web, comando, monkeypatch):
+    def restaurar(self):
+        raise KeyboardInterrupt
+
+    _grave_en_otro(web)
+    monkeypatch.setattr(undo.Copia, "restaurar", restaurar)
+
+    r = comando.lanzar("todos", "s", "s")
+
+    assert r.exit_code == 1, r.output
+    assert "Repite la vuelta atrás con `wie undo ejemplo.com`" in r.stderr
+    assert "ya está restaurada" not in r.output
+
+
+def test_si_la_orden_no_termina_pide_esperar_antes_de_restaurar(web, comando):
+    def cortar(ejecutar):
+        ejecutar()
+        return subprocess.CompletedProcess([], 255, "", "")
+
+    web.en_la_orden(cortar)
+
+    r = comando.lanzar("todos", "s", "n")
+
+    assert r.exit_code == 2, r.output
+    assert _actualizados(web) == ["akismet"]
+    assert r.stdout.index("espera unos minutos antes de contestar") < r.stdout.index("¿Restaurar")
+    assert "wie undo ejemplo.com" in r.stderr
+    assert web.copia.ruta is None and _manifiesto(web)["estado"] == "en curso"
+    assert comando.vaciados == []
+
+
+def test_el_motivo_se_muestra_entero_con_como_volver(web, comando):
+    largo = "x" * 400  # con el fallo delante, `limpio` cortaría antes de decir cómo volver
+    web.hace(f'echo rompe > "$WEB/wp-content/resto.php"; echo "Error: {largo}" >&2; exit 1\n')
+
+    r = comando.lanzar("1", "s", "n")
+
+    assert "sigue mal" in r.stderr
+    assert "Vuelve atrás con `wie undo ejemplo.com` (copia en " in r.stderr
+
+
+@pytest.mark.parametrize("respuestas", [("todos", "n"), ("todos", ""), ("todos",), ("",), ()])
+def test_sin_un_si_no_crea_copia_ni_cambia_nada(web, comando, tmp_path, respuestas):
+    r = comando.lanzar(*respuestas)
+
+    assert r.exit_code == 2, r.output
+    assert web.updates() == []
+    assert not (web.casa / "wie-backups").exists()
+    assert not any(linea.startswith(("db export", "db import")) for linea in web.llamadas())
+    assert comando.vaciados == [] and _historial(tmp_path) == []
+    assert "no se ha cambiado nada" in r.stdout
+
+
+def test_solo_los_elegidos_por_numero(web, comando):
+    r = comando.lanzar("9", "a", "3, 1 3", "s")
+
+    assert r.exit_code == 0, r.output
+    assert _actualizados(web) == ["akismet", "astra"]
+    assert web.leer("otro") == "vieja"
+    assert r.stderr.count("del 1 al 3") == 2
+
+
+def test_wordpress_todavia_no_se_actualiza(web, comando):
+    web.pendientes(plugins=("akismet",), temas=(), nucleo=("7.2",))
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 0, r.output
+    assert "todavía no" in r.stdout
+    assert _actualizados(web) == ["akismet"]
+    assert not any(linea.startswith("core update") for linea in web.llamadas())
+
+
+def test_si_solo_hay_lo_que_no_puede_actualizar_no_pregunta(web, comando):
+    web.pendientes(plugins=(), temas=(), nucleo=("7.2",))
+
+    r = comando.lanzar()
+
+    assert r.exit_code == 2, r.output
+    assert "¿Cuáles?" not in r.stdout and web.updates() == []
+
+
+def test_lo_que_no_se_puede_copiar_no_para_a_los_demas(web, comando):
+    web.pendientes(plugins=("fantasma", "akismet"), temas=())
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 2, r.output
+    assert _actualizados(web) == ["akismet"]
+    assert "fantasma: sin actualizar" in r.stdout
+    assert "Hechos 1, repuestos 0, sin actualizar 1" in r.stdout
+
+
+# Un plugin que se queda desactivado
+
+
+def test_si_se_desactiva_y_al_reponer_vuelve_queda_repuesto(web):
+    web.hace(_hace("apagado"))
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto", r.motivo
+    assert "desactivado" in r.motivo and "akismet" in r.motivo
+    assert web.leer() == "vieja"
+
+
+@pytest.mark.parametrize("victima", ["akismet", "otro"])
+def test_si_sigue_desactivado_es_grave(web, victima):
+    lista = json.dumps([_item(n, status="inactive" if n == victima else "active")
+                        for n in ("akismet", "otro")])
+    web.hace(f"printf '%s\\n' {shlex.quote(lista)} > \"$D/plugins\"\n" + _hace())
+
+    r = web.actualizar()
+
+    assert r.estado == "grave"
+    assert f"desactivado: {victima}" in r.motivo and "wie undo ejemplo.com" in r.motivo
+    assert web.leer() == "vieja"
+    assert not any(linea.startswith("plugin activate") for linea in web.llamadas())
+
+
+def test_uno_que_ya_estaba_inactivo_queda_hecho(web):
+    web.pendientes(inactivos=("akismet",))
+
+    assert web.actualizar().estado == "hecho"
+
+
+def test_sin_saber_cuales_estan_activos_no_se_actualiza(web):
+    web.dato("plugins", "Fatal error\n")
+
+    with pytest.raises(WieError, match="plugins"):
+        web.actualizar()
+
+    assert web.updates() == [] and web.copia.elementos == []
+
+
+# Lo que ya estaba mal y lo que empeora al final
+
+
+def _curl_con(web, regla):
+    web.binario("curl", web._rellenar(_CURL.replace("printf '<html>", regla + "\nprintf '<html>")))
+
+
+def test_las_paginas_que_ya_fallaban_se_dicen_en_el_resumen(web, comando):
+    _curl_con(web, 'case "$*" in *wp-login*) C=404;; esac')
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 2, r.output
+    assert "Hechos 3" in r.stdout
+    assert "Ya fallaba antes de actualizar: /wp-login.php (404)" in r.stdout
+
+
+def test_si_empeora_al_final_ofrece_restaurar(web, comando, monkeypatch):
+    def vaciar(s, poner_prefijo=False, **otros):
+        comando.vaciados.append(poner_prefijo)
+        if not poner_prefijo:  # al vaciar aparece el fallo que la caché tapaba
+            (web.raiz / "wp-content" / "resto.php").write_text("rompe")
+        return {"hecho": [], "avisos": [], "portada": "500"}
+
+    monkeypatch.setattr(cache, "vaciar", vaciar)
+
+    r = comando.lanzar("todos", "s", "s")
+
+    assert r.exit_code == 2, r.output
+    assert "Ha empeorado" in r.stdout and "¿Restaurar la copia?" in r.stdout
+    assert web.leer() == "vieja" and comando.vaciados == [False, True]
+
+
+def test_sin_web_con_que_comparar_no_hace_ni_la_copia(web, comando):
+    (web.raiz / "wp-content" / "resto.php").write_text("rompe fatal")
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code != 0
+    assert web.updates() == [] and not (web.casa / "wie-backups").exists()
+
+
+def test_ctrl_c_a_medias_apunta_y_dice_como_volver(web, comando, tmp_path):
+    def interrumpir(ejecutar):
+        ejecutar()
+        raise KeyboardInterrupt
+
+    web.en_la_orden(interrumpir)
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 1, r.output
+    assert _actualizados(web) == ["akismet"]
+    assert "wie undo ejemplo.com" in r.stderr
+    assert "interrumpido" in _historial(tmp_path)[0]
+    assert _manifiesto(web)["estado"] == "en curso"
+
+
+# Abrir el sitio
+
+
+def test_en_un_multisitio_no_actualiza_pero_json_lista(monkeypatch, falso):
+    falso.responde(plugins=_lista(_item("akismet")))
+    reglas = [*_reglas_php(), *_reglas_de_abrir(multisitio=True)]
+
+    for args, codigo in (([], 1), (["--json"], 0)):
+        remoto, _ = _simular_ssh(monkeypatch, reglas)
+        falso.enchufar(remoto)
+        r = runner.invoke(app, ["update", "u@vps", "ejemplo.com", *args], input="todos\ns\n")
+
+        assert r.exit_code == codigo, r.output
+    assert not any("plugin update" in orden for orden in falso.llamadas())
