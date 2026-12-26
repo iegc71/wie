@@ -155,6 +155,26 @@ fi
 printf 'WIE\tnecesita_kb\t%s\n' "$K"
 """
 
+# Lo que habrá que escribir al reponer la carpeta $P. Apartar lo que hay es
+# renombrarlo, que no ocupa, salvo que la copia ($B) esté en otro disco: entonces
+# apartar y poner son copias, y además tiene que caber en el disco de la web.
+# `df` sigue los enlaces y distingue los montajes, que `mv` tampoco cruza.
+_MEDIR_CARPETA = r"""gzip -t "$B/$K" || { echo "wie: la copia $K está dañada" >&2; exit 3; }
+N=$(($(gzip -dc "$B/$K" | wc -c) / 1024 + 1))
+D=$(dirname "$R/$P")
+while [ ! -d "$D" ]; do D=$(dirname "$D"); done
+disco() { df -P "$1" | awk 'NR==2{$2=$3=$4=$5=""; print}'; }
+A=0
+X=$(disco "$D")
+if [ -z "$X" ] || [ "$X" != "$(disco "$B")" ]; then
+  [ ! -e "$R/$P" ] || A=$(du -sk "$R/$P" | cut -f1)
+  L=$(df -Pk "$D" | awk 'NR==2{print $4}')
+  [ "$(((${L:-0} + A) * 2))" -ge "$((N * 3))" ] ||
+    { echo "wie: no hay espacio en el disco de la web para reponer $P" >&2; exit 3; }
+fi
+printf 'WIE\tnecesita_kb\t%s\n' "$((A + N))"
+"""
+
 # Lo que ocupa lo que hay ahora en $F y habrá que apartar.
 _MEDIR_APARTADO = r"""KB=0
 [ ! -e "$F" ] || KB=$(du -skL "$F" | cut -f1)
@@ -582,7 +602,8 @@ printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$R/$P" | cut -f1)"
         copia = self._reservar(".tar.gz")
         self._copiar(
             "set -e\n" + _variables(B=self.ruta, P=ruta, K=copia)
-            + 'tar -C "$R" -czf "$B/$K" -- "$P"\n',
+            + 'tar -C "$R" -czf "$B/$K" -- "$P"\n'
+            + 'tar -tzf "$B/$K" >/dev/null\n',  # de ella depende poder cambiar la carpeta
             f"«{ruta}»",
         )
         return self._apuntar({"tipo": "carpeta", "ruta": ruta, "copia": copia})
@@ -874,11 +895,7 @@ printf 'WIE\tnecesita_kb\t%s\n' "$(du -sk "$F" | cut -f1)"
                 )
             script += _MEDIR_APARTADO
         elif tipo == "carpeta":
-            script = variables + _variables(P=e["ruta"]) + r"""gzip -t "$B/$K" || { echo "wie: la copia $K está dañada" >&2; exit 3; }
-A=0
-[ ! -e "$R/$P" ] || A=$(du -sk "$R/$P" | cut -f1)
-printf 'WIE\tnecesita_kb\t%s\n' "$((A + $(gzip -dc "$B/$K" | wc -c) / 1024 + 1))"
-"""
+            script = variables + _variables(P=e["ruta"]) + _MEDIR_CARPETA
         elif tipo == "fichero":
             script = variables + _variable_fichero(e["ruta"])
             if e["existia"]:
@@ -1049,6 +1066,37 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
         self._exigir_validos()
         return self._leer_almacen()
 
+    def _nueva_vuelta(self, fecha: str) -> str:
+        """Donde el dueño saca la copia y aparta lo que hay."""
+        return self._nueva_carpeta(
+            f"{self.ruta}/vuelta-{fecha}", 'mkdir "$C/nuevo" "$C/sustituido"\n'
+        )
+
+    def exigir_reponible(self, elemento: dict) -> None:
+        """Antes de cambiar una carpeta ya copiada: que luego quepa reponerla.
+
+        Se pide el doble de lo que ocupará, porque la versión nueva también ocupa.
+        """
+        necesita = self._comprobar(elemento, {})
+        _, libre = self._medir("", carpeta=self.ruta)
+        self._exigir_espacio(2 * necesita, libre)
+
+    def restaurar_uno(self, elemento: dict) -> str:
+        """Repone solo esa carpeta de la copia, que no se marca `deshecha`.
+
+        Lo que había no se borra: queda apartado en la carpeta que devuelve.
+        """
+        self._exigir_misma_web()
+        suyo = elemento in self.elementos and elemento.get("tipo") == "carpeta"
+        if not suyo or not _elemento_valido(elemento, self.s.remoto.cfg):
+            raise WieError(f"la copia {self.ruta} no tiene esa carpeta: no toco nada.")
+        necesita = self._comprobar(elemento, {})
+        _, libre = self._medir("", carpeta=self.ruta)
+        self._exigir_espacio(necesita, libre)
+        vuelta = self._nueva_vuelta(_ahora())
+        self._restaurar(elemento, {False: vuelta}, {})
+        return vuelta
+
     def restaurar(self) -> str | None:
         """Vuelve atrás del último elemento al primero y marca la copia `deshecha`.
 
@@ -1077,11 +1125,7 @@ printf 'WIE\tnecesita_kb\t%s\n' "$A"
             _, libre = self._medir("", carpeta=carpeta, root=root)
             self._exigir_espacio(necesita[root], libre)
         fecha = _ahora()
-        vueltas = {
-            False: self._nueva_carpeta(
-                f"{self.ruta}/vuelta-{fecha}", 'mkdir "$C/nuevo" "$C/sustituido"\n'
-            )
-        }
+        vueltas = {False: self._nueva_vuelta(fecha)}
         if con_root:
             vueltas[True] = self._nueva_carpeta(
                 f"{carpetas[True]}/vuelta-{fecha}", 'mkdir "$C/sustituido"\n', root=True

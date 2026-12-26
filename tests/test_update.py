@@ -4,21 +4,27 @@
 """
 
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from falsos import sitio_falso  # antes que wie.update
 from test_session import _reglas as _reglas_de_abrir, _simular_ssh
+from test_undo import _Local
+import wie.snapshot as snapshot
+import wie.undo as undo
 import wie.update as update
 from wie.cli import app
 from wie.inspectors import php, wordpress
-from wie.session import WieError
+from wie.session import Sitio, WieError
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="ejecuta los scripts con sh")
 
@@ -31,6 +37,11 @@ def sin_red(monkeypatch):
         raise urllib.error.URLError("sin red")
 
     monkeypatch.setattr(php.urllib.request, "urlopen", urlopen)
+
+
+@pytest.fixture(autouse=True)
+def sin_esperas(monkeypatch):
+    monkeypatch.setattr(update, "time", SimpleNamespace(sleep=lambda segundos: None), raising=False)
 
 
 _WP = r"""#!/bin/sh
@@ -441,3 +452,542 @@ def test_se_puede_importar_el_primero():
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=False,
     )
     assert r.returncode == 0, r.stderr
+
+
+# --- Actualizar uno (E4-T2) --------------------------------------------------
+#
+# Aquí todo se ejecuta de verdad: la copia, la orden, la foto y la vuelta atrás,
+# sobre un WordPress de juguete con un `wp` y un `curl` de mentira.
+
+_WP_WEB = r"""#!/bin/sh
+# Lo que hace «update» lo dice cada test en `actualizar`; $X es la carpeta afectada.
+D=__D__; WEB=__WEB__
+shift  # --path=...
+printf '%s\n' "$*" >> "$D/llamadas"
+case "$1 $2" in
+  "cli version") cat "$D/version" ;;
+  "plugin path") cat "$D/ruta_plugins" ;;
+  "theme path") cat "$D/ruta_temas" ;;
+  "plugin update"|"theme update") X="$WEB/wp-content/${1}s/$3"; . "$D/actualizar" ;;
+  "post list") ;;
+  "eval-file -") cat >/dev/null; echo 'WIE_JSON []' ;;
+  "eval "*) if grep -rqs fatal "$WEB/wp-content"; then echo 'PHP Fatal error: x' >&2; exit 255; fi
+    echo WIE_CARGA_OK ;;
+  *) echo "Error: orden inesperada: $*" >&2; exit 9 ;;
+esac
+"""
+
+# La web responde según lo que haya en sus ficheros.
+_CURL = r"""#!/bin/sh
+WEB=__WEB__
+C=200
+grep -rqs rompe "$WEB/wp-content" && C=500
+[ -n "$(find "$WEB/.maintenance" -prune -mmin -10 2>/dev/null)" ] && C=503
+printf '<html><body>%2000s</body></html>\n\n%s' x "$C"
+"""
+
+
+def _hace(contenido="nueva", estado="Updated", codigo=0, antes=""):
+    return (
+        antes + f'echo {contenido} > "$X/a.php"\n'
+        'printf \'[{"name":"%s","old_version":"1.0","new_version":"1.1","status":"%s"}]\\n\' '
+        f'"$3" {estado}\nexit {codigo}\n'
+    )
+
+
+class Web:
+    def __init__(self, tmp_path, monkeypatch):
+        self.datos = tmp_path / "wp"
+        self.bin = tmp_path / "bin"
+        self.casa = tmp_path / "web de 'la' $(x)"
+        self.raiz = self.casa / "htdocs"
+        self.plugins = self.raiz / "wp-content" / "plugins"
+        self.temas = self.raiz / "wp-content" / "themes"
+        for carpeta in (self.datos, self.bin, self.plugins, self.temas):
+            carpeta.mkdir(parents=True)
+        for carpeta in (self.plugins / "akismet", self.plugins / "otro", self.temas / "astra"):
+            carpeta.mkdir()
+            (carpeta / "a.php").write_text("vieja\n")
+        wp = self.binario("wp", self._rellenar(_WP_WEB))
+        self.binario("curl", self._rellenar(_CURL))
+        self.dato("version", "WP-CLI 3.0.1\n")
+        self.dato("ruta_plugins", f"{self.plugins}\n")
+        self.dato("ruta_temas", f"{self.temas}\n")
+        self.hace(_hace())
+        monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+
+        remoto = _Local("u@vps", [])
+        remoto.root = str(self.raiz)
+        remoto.cfg = str(self.casa / "wp-config.php")
+        remoto.wpbin = str(wp)
+        self.s = Sitio(remoto=remoto, servidor="u@vps", dominio="ejemplo.com",
+                       info={"home": "https://ejemplo.com"}, permisos={}, ip=None,
+                       wordops=True, root=False)  # sin almacén de root: no hay sudo
+        self.copia = undo.Copia.crear(self.s, "update")
+
+    def _rellenar(self, texto):
+        return texto.replace("__D__", shlex.quote(str(self.datos))).replace(
+            "__WEB__", shlex.quote(str(self.raiz))
+        )
+
+    def binario(self, nombre, texto):
+        ruta = self.bin / nombre
+        ruta.write_text(texto)
+        ruta.chmod(0o755)
+        return ruta
+
+    def dato(self, nombre, texto):
+        (self.datos / nombre).write_text(texto)
+
+    def hace(self, texto):
+        self.dato("actualizar", texto)
+
+    def llamadas(self):
+        fichero = self.datos / "llamadas"
+        return fichero.read_text().splitlines() if fichero.exists() else []
+
+    def updates(self):
+        return [linea for linea in self.llamadas() if linea.split()[1:2] == ["update"]]
+
+    def leer(self, slug="akismet", carpeta=None):
+        return ((carpeta or self.plugins) / slug / "a.php").read_text().strip()
+
+    def en_la_orden(self, hacer):
+        """Sustituye lo que pasa al lanzar la actualización desde aquí."""
+        ejecutar = self.s.remoto.run
+
+        def run(script, **kwargs):
+            if " update akismet" in script:
+                return hacer(lambda: ejecutar(script, **kwargs))
+            return ejecutar(script, **kwargs)
+
+        self.s.remoto.run = run
+
+    def actualizar(self, tipo="plugin", slug="akismet", antes=None, **cambios):
+        pendiente = update.Pendiente(tipo, slug, slug.title(), "1.0", "1.1", **cambios)
+        antes = antes or snapshot.tomar(self.s)
+        return update.actualizar_uno(self.s, self.copia, pendiente, antes)
+
+
+@pytest.fixture
+def web(tmp_path, monkeypatch):
+    return Web(tmp_path, monkeypatch)
+
+
+def test_uno_que_va_bien_queda_hecho(web):
+    r = web.actualizar()
+
+    assert (r.estado, r.motivo) == ("hecho", "")
+    assert web.leer() == "nueva"
+    assert [p.codigo for p in r.foto.paginas] == ["200"] * 3
+    assert web.updates() == ["plugin update akismet --format=json"]
+    assert web.copia.elementos == [
+        {"tipo": "carpeta", "ruta": "wp-content/plugins/akismet", "copia": "1.tar.gz"}
+    ]
+
+
+@pytest.mark.parametrize("tipo, slug", [("plugin", "akismet"), ("theme", "astra")])
+def test_si_la_foto_empeora_repone_solo_esa_carpeta(web, tipo, slug):
+    web.copia.carpeta("wp-content/plugins/otro")
+    (web.plugins / "otro" / "a.php").write_text("ya actualizado\n")
+    web.hace(_hace("rompe"))
+
+    r = web.actualizar(tipo, slug)
+
+    assert r.estado == "repuesto"
+    carpeta = web.plugins if tipo == "plugin" else web.temas
+    assert web.leer(slug, carpeta) == "vieja"
+    assert web.leer("otro") == "ya actualizado"
+    (apartada,) = Path(web.copia.ruta).glob("vuelta-*/sustituido/wp-content/*/*/a.php")
+    assert apartada.read_text() == "rompe\n"
+    assert [p.codigo for p in r.foto.paginas] == ["200"] * 3
+
+
+def test_updated_pero_con_la_portada_a_500_es_un_fallo(web):
+    web.hace(_hace("rompe"))
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto"
+    assert "/ responde 500 (antes 200)" in r.motivo
+    assert web.leer() == "vieja"
+
+
+def test_si_wordpress_deja_de_cargar_tambien_es_un_fallo(web):
+    web.hace(_hace("fatal"))
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto" and "ya no carga" in r.motivo
+    assert web.leer() == "vieja"
+
+
+def test_si_tras_reponer_sigue_mal_es_grave(web):
+    web.hace(_hace("nueva", antes='echo rompe > "$WEB/wp-content/resto.php"\n'))
+
+    r = web.actualizar()
+
+    assert r.estado == "grave"
+    assert web.leer() == "vieja"  # lo que se podía reponer, repuesto
+    assert "sigue mal" in r.motivo and "wie undo ejemplo.com" in r.motivo
+
+
+@pytest.mark.parametrize("fallo", ["al extraer", "copia dañada"])
+def test_si_no_se_puede_reponer_es_grave_y_la_carpeta_no_se_pierde(web, fallo):
+    if fallo == "al extraer":
+        tar = shutil.which("tar")
+        web.binario("tar", f'#!/bin/sh\ncase "$*" in *-xpzf*) exit 2;; esac\nexec {tar} "$@"\n')
+        web.hace(_hace("rompe"))
+    else:  # la orden destroza la copia
+        web.hace(_hace("rompe", antes='for f in __COPIAS__/*/1.tar.gz; do echo x > "$f"; done\n'
+                       .replace("__COPIAS__", shlex.quote(str(web.casa / "wie-backups")))))
+
+    r = web.actualizar()
+
+    assert r.estado == "grave"
+    assert web.leer() == "rompe"
+    assert "no pude reponer" in r.motivo and web.copia.ruta in r.motivo
+
+
+@pytest.mark.parametrize("version, con_opcion", [("WP-CLI 3.0.1", True), ("WP-CLI 2.12.0", False)])
+def test_include_vcs_solo_con_wp_cli_3(web, version, con_opcion):
+    (web.raiz / ".git").mkdir()
+    web.dato("version", version + "\n")
+    # Como de verdad: la 3 se lo salta sin decir nada; la 2.12 no conoce la opción.
+    if con_opcion:
+        web.hace('case "$*" in *--include-vcs*) ;; *) exit 1;; esac\n' + _hace())
+    else:
+        web.hace('case "$*" in *--include-vcs*) echo "Error: unknown" >&2; exit 1;; esac\n' + _hace())
+
+    r = web.actualizar(en_git=True)
+
+    assert r.estado == "hecho", r.motivo
+    (orden,) = web.updates()
+    assert ("--include-vcs" in orden.split()) is con_opcion
+
+
+def test_sin_git_encima_no_se_usa_include_vcs(web):
+    assert web.actualizar().estado == "hecho"
+    assert "--include-vcs" not in web.updates()[0]
+
+
+@pytest.mark.parametrize("version", ["", "wp 3\n"])
+def test_con_git_encima_y_sin_saber_la_version_no_se_toca(web, version):
+    web.dato("version", version)
+
+    with pytest.raises(WieError, match="versión de WP-CLI"):
+        web.actualizar(en_git=True)
+
+    assert web.updates() == [] and web.copia.elementos == []
+
+
+def test_salida_vacia_y_codigo_1_no_es_hecho(web):
+    web.hace("exit 1\n")
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto"
+    assert "código 1" in r.motivo
+    assert web.leer() == "vieja"
+
+
+@pytest.mark.parametrize("accion", [
+    "exit 0\n",  # no dice nada
+    _hace(estado="Error", codigo=1),
+    _hace(estado="Error"),
+    _hace(codigo=1),
+    'echo nueva > "$X/a.php"; echo \'[{"name":"otra","status":"Updated"}]\'\n',
+    'echo nueva > "$X/a.php"; echo "Success: Updated 1 of 1 plugins."\n',
+])
+def test_sin_un_updated_claro_no_es_hecho(web, accion):
+    web.hace(accion)
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto" and r.motivo
+    assert web.leer() == "vieja"
+
+
+def test_si_la_carpeta_desaparece_no_es_hecho(web):
+    web.hace('mv "$X" "$X-renombrado"\n'
+             'echo \'[{"name":"akismet","status":"Updated"}]\'\n')
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto" and "carpeta" in r.motivo
+    assert web.leer() == "vieja"
+
+
+def test_si_el_servidor_corta_la_orden_por_tiempo_se_repone_sin_mantenimiento(web):
+    web.hace('echo "<?php" > "$WEB/.maintenance"\necho rompe > "$X/a.php"\nexit 124\n')
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto", r.motivo
+    assert web.leer() == "vieja"
+    assert not (web.raiz / ".maintenance").exists()
+
+
+def test_el_mantenimiento_que_deja_la_orden_se_borra(web):
+    web.hace(_hace(antes='echo "<?php" > "$WEB/.maintenance"\n'))
+
+    r = web.actualizar()
+
+    assert r.estado == "hecho", r.motivo
+    assert not (web.raiz / ".maintenance").exists()
+
+
+def test_un_mantenimiento_viejo_no_se_toca_ni_estorba(web):
+    marca = web.raiz / ".maintenance"
+    marca.write_text("<?php")
+    os.utime(marca, (1, 1))
+    antes = snapshot.Foto(
+        [snapshot.Pagina("https://ejemplo.com/", "503", 5000, False, "", "local")], ""
+    )
+
+    web.actualizar(antes=antes)
+
+    assert marca.exists() and web.updates()
+
+
+def test_con_otra_actualizacion_en_marcha_no_se_toca(web):
+    antes = snapshot.tomar(web.s)
+    (web.raiz / ".maintenance").write_text("<?php")
+
+    with pytest.raises(WieError, match="maintenance"):
+        web.actualizar(antes=antes)
+
+    assert web.updates() == [] and web.copia.elementos == []
+    assert (web.raiz / ".maintenance").exists()
+
+
+@pytest.mark.parametrize("corte", [
+    subprocess.CompletedProcess([], 255, "", ""),
+    subprocess.CompletedProcess([], 0, "[", ""),
+    "tiempo",
+])
+def test_si_la_orden_no_termina_es_grave_y_no_se_pisa(web, corte):
+    def cortar(ejecutar):
+        ejecutar()  # allí sigue y cambia la carpeta
+        if corte == "tiempo":
+            raise WieError("el VPS tardó demasiado en responder.")
+        return corte
+
+    web.hace(_hace("a-medias"))
+    web.en_la_orden(cortar)
+
+    r = web.actualizar()
+
+    assert r.estado == "grave"
+    assert web.leer() == "a-medias"  # puede seguir escribiendo: no se toca encima
+    assert "wie undo ejemplo.com" in r.motivo and web.copia.ruta in r.motivo
+    assert not list(Path(web.copia.ruta).glob("vuelta-*"))
+    # Y la copia vale para volver atrás.
+    web.copia.restaurar()
+    assert web.leer() == "vieja"
+
+
+@pytest.mark.parametrize("cuando", ["actualizar", "reponer"])
+def test_ctrl_c_dice_como_volver_atras(web, capsys, cuando):
+    def interrumpir(ejecutar):
+        ejecutar()
+        raise KeyboardInterrupt
+
+    if cuando == "actualizar":
+        web.en_la_orden(interrumpir)
+    else:
+        web.hace(_hace("rompe"))
+        ejecutar = web.s.remoto.run
+
+        def run(script, **kwargs):
+            if "-xpzf" in script:
+                raise KeyboardInterrupt
+            return ejecutar(script, **kwargs)
+
+        web.s.remoto.run = run
+
+    with pytest.raises(KeyboardInterrupt):
+        web.actualizar()
+
+    dicho = capsys.readouterr().err
+    assert "wie undo ejemplo.com" in dicho and web.copia.ruta in dicho
+
+
+@pytest.mark.parametrize("fallo", [
+    '#!/bin/sh\nexit 2\n',
+    '#!/bin/sh\ncase "$*" in *-czf*) echo cortado > "$4"; exit 0;; esac\nexit 1\n',
+])
+def test_sin_copia_verificada_no_se_actualiza(web, fallo):
+    antes = snapshot.tomar(web.s)
+    web.binario("tar", fallo)
+
+    with pytest.raises(WieError, match="copia"):
+        web.actualizar(antes=antes)
+
+    assert web.updates() == [] and web.copia.elementos == []
+    assert web.leer() == "vieja"
+
+
+def test_con_mal_de_memoria_se_repite_con_mas(web):
+    web.binario("php", '#!/bin/sh\necho "$1 $2" >> "$0.log"\nshift 2\nMEM=1 exec "$@"\n')
+    web.hace('if [ -z "$MEM" ]; then echo "PHP Fatal error: Allowed memory size of 1 bytes" >&2; '
+             'exit 255; fi\n' + _hace())
+
+    r = web.actualizar()
+
+    assert r.estado == "hecho", r.motivo
+    assert (web.bin / "php.log").read_text() == "-d memory_limit=512M\n"
+    assert len(web.updates()) == 2
+
+
+def test_un_plugin_de_un_solo_fichero_copia_solo_ese_fichero(web):
+    (web.plugins / "hello.php").write_text("vieja\n")
+    web.hace('echo rompe > "$WEB/wp-content/plugins/hello.php"\n'
+             'echo \'[{"name":"hello","status":"Updated"}]\'\n')
+
+    r = web.actualizar(slug="hello")
+
+    assert r.estado == "repuesto", r.motivo
+    assert web.copia.elementos[0]["ruta"] == "wp-content/plugins/hello.php"
+    assert (web.plugins / "hello.php").read_text() == "vieja\n"
+    assert web.leer() == "vieja"
+
+
+def test_una_raiz_con_enlaces_vale(web):
+    real = web.casa / "de verdad"
+    web.raiz.rename(real)
+    web.raiz.symlink_to(real)
+    web.dato("ruta_plugins", f"{real.resolve()}/wp-content/plugins\n")
+
+    r = web.actualizar()
+
+    assert r.estado == "hecho", r.motivo
+    assert web.copia.elementos[0]["ruta"] == "wp-content/plugins/akismet"
+
+
+@pytest.mark.parametrize("caso", [
+    "enlace", "fuera de la raíz", "no existe", "sin ruta", "carpeta y fichero",
+])
+def test_lo_que_no_se_puede_copiar_bien_no_se_actualiza(web, tmp_path, caso):
+    slug = "akismet"
+    if caso == "enlace":
+        (web.plugins / "akismet").rename(web.casa / "repo")
+        (web.plugins / "akismet").symlink_to(web.casa / "repo")
+    elif caso == "fuera de la raíz":
+        (tmp_path / "fuera" / "akismet").mkdir(parents=True)
+        web.dato("ruta_plugins", f"{tmp_path / 'fuera'}\n")
+    elif caso == "no existe":
+        slug = "nada"
+    elif caso == "sin ruta":
+        web.dato("ruta_plugins", "")
+    else:
+        (web.plugins / "akismet.php").write_text("x")
+    antes = snapshot.tomar(web.s)
+
+    with pytest.raises(WieError):
+        web.actualizar(slug=slug, antes=antes)
+
+    assert web.updates() == [] and web.copia.elementos == []
+
+
+@pytest.mark.parametrize("tipo, slug, cambios", [
+    ("core", "core", {}),  # WordPress, todavía no
+    ("plugin", "--all", {}),
+    ("plugin", "../../..", {}),
+    ("plugin", "akismet", {"salta": "su carpeta tiene .git"}),
+])
+def test_lo_que_no_toca_actualizar_no_pide_nada(web, tipo, slug, cambios):
+    antes = snapshot.tomar(web.s)
+    web.dato("llamadas", "")
+
+    with pytest.raises(WieError):
+        web.actualizar(tipo, slug, antes=antes, **cambios)
+
+    assert web.llamadas() == [] and web.copia.ruta is None
+
+
+def test_sin_nada_con_que_comparar_no_se_actualiza(web):
+    (web.raiz / "wp-content" / "resto.php").write_text("rompe fatal")
+
+    with pytest.raises(WieError, match="comparar"):
+        web.actualizar()
+
+    assert web.updates() == [] and web.copia.ruta is None
+
+
+@pytest.mark.parametrize("contenido", ["nueva", "rompe"])
+def test_antes_de_cada_foto_espera_a_que_opcache_vea_el_cambio(web, monkeypatch, contenido):
+    pasos = []
+    monkeypatch.setattr(update, "time", SimpleNamespace(sleep=pasos.append))
+    web.hace(_hace(contenido))
+    ejecutar = web.s.remoto.run
+
+    def run(script, **kwargs):
+        for marca, paso in ((" update akismet", "cambio"), ("-xpzf", "reponer"),
+                            ("command -v curl", "foto")):
+            if marca in script:
+                pasos.append(paso)
+        return ejecutar(script, **kwargs)
+
+    antes = snapshot.tomar(web.s)
+    web.s.remoto.run = run
+
+    web.actualizar(antes=antes)
+
+    espera = update._ESPERA_OPCACHE
+    assert espera > 5
+    cambio = ["cambio", espera, "foto"]
+    assert pasos == (cambio if contenido == "nueva" else [*cambio, "reponer", espera, "foto"])
+
+
+def test_con_sitio_para_copiar_pero_no_para_reponer_no_se_actualiza(web):
+    (web.plugins / "akismet" / "grande").write_bytes(b"x" * 1_000_000)
+    antes = snapshot.tomar(web.s)
+    web.binario("df", "#!/bin/sh\necho x; echo 'd 9 9 2000 0% /'\n")
+
+    with pytest.raises(WieError, match="reponer"):
+        web.actualizar(antes=antes)
+
+    assert web.updates() == [] and web.leer() == "vieja"
+
+
+@pytest.mark.parametrize("escribe", [
+    'echo "<?php \\$upgrading = 2;" > "$WEB/.maintenance"\n',  # cambia lo que dice
+    'touch "$WEB/.maintenance"\n',  # lo mismo, pero vuelve a estar en vigor
+])
+def test_un_mantenimiento_viejo_que_la_orden_reescribe_se_borra(web, escribe):
+    marca = web.raiz / ".maintenance"
+    marca.write_text("<?php $upgrading = 1;")
+    os.utime(marca, (1, 1))
+    web.hace(escribe + "exit 255\n")
+
+    r = web.actualizar()
+
+    assert not marca.exists()
+    assert r.estado == "repuesto", r.motivo
+
+
+def test_si_queda_una_carpeta_con_otro_nombre_se_dice_y_no_se_borra(web):
+    web.hace('mv "$X" "$X-pro"\n'
+             'echo \'[{"name":"akismet","status":"Updated"}]\'\n')
+
+    r = web.actualizar()
+
+    assert r.estado == "repuesto"
+    assert "carpeta nueva" in r.motivo and "wp-content/plugins/akismet-pro" in r.motivo
+    assert "otro" not in r.motivo
+    assert (web.plugins / "akismet-pro").is_dir()
+
+
+def test_sin_carpetas_nuevas_no_se_habla_de_ellas(web):
+    web.hace(_hace("rompe"))
+
+    assert "carpeta nueva" not in web.actualizar().motivo
+
+
+def test_una_carpeta_nueva_se_dice_aunque_haya_que_repetir_por_memoria(web):
+    web.binario("php", '#!/bin/sh\nshift 2\nMEM=1 exec "$@"\n')
+    web.hace('if [ -z "$MEM" ]; then mkdir "$X-pro"; echo "Allowed memory size" >&2; exit 255; fi\n'
+             "exit 1\n")
+
+    assert "wp-content/plugins/akismet-pro" in web.actualizar().motivo

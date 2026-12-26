@@ -751,6 +751,138 @@ def test_sh_nginx_rechaza_lo_restaurado_y_se_repone(casa, monkeypatch, nginx, qu
     assert (casa.bd.parent / "recargas").exists() is (nginx == 0)
 
 
+# --- Reponer una sola carpeta (`wie update`) ---------------------------------
+
+
+def _dos_carpetas(casa):
+    """Una copia con dos plugins, los dos ya cambiados."""
+    otro = casa.raiz / "wp-content/plugins/otro"
+    otro.mkdir()
+    (otro / "a.php").write_text("viejo")
+    copia = undo.Copia.crear(casa.s, "update")
+    primero = copia.carpeta("wp-content/plugins/mi plugin's")
+    segundo = copia.carpeta("wp-content/plugins/otro")
+    (casa.plugin / "a.php").write_text("nuevo")
+    (casa.plugin / "extra.php").write_text("extra")
+    (otro / "a.php").write_text("nuevo")
+    return copia, primero, segundo, otro
+
+
+@con_sh
+def test_sh_reponer_una_carpeta_no_toca_las_demas(casa):
+    copia, primero, _, otro = _dos_carpetas(casa)
+
+    vuelta = Path(copia.restaurar_uno(primero))
+
+    assert (casa.plugin / "a.php").read_text() == "viejo"
+    assert not (casa.plugin / "extra.php").exists()
+    assert (otro / "a.php").read_text() == "nuevo"
+    apartado = vuelta / "sustituido/wp-content/plugins/mi plugin's"
+    assert (apartado / "a.php").read_text() == "nuevo" and (apartado / "extra.php").exists()
+    # La copia sigue viva: se puede volver atrás entera, también lo ya repuesto.
+    assert copia.estado == "en curso" and casa.leer_manifiesto(copia)["estado"] == "en curso"
+    copia.restaurar()
+    assert (casa.plugin / "a.php").read_text() == "viejo" and (otro / "a.php").read_text() == "viejo"
+
+
+@con_sh
+def test_sh_reponer_una_carpeta_que_ya_no_esta(casa):
+    copia, primero, _, _ = _dos_carpetas(casa)
+    shutil.rmtree(casa.plugin)
+
+    copia.restaurar_uno(primero)
+
+    assert (casa.plugin / "a.php").read_text() == "viejo"
+
+
+@con_sh
+@pytest.mark.parametrize("fallo", ["copia dañada", "al extraer", "al ponerla", "sin espacio"])
+def test_sh_si_no_se_puede_reponer_la_actual_se_queda(casa, monkeypatch, fallo):
+    copia, primero, _, _ = _dos_carpetas(casa)
+    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+    if fallo == "copia dañada":
+        (Path(copia.ruta) / primero["copia"]).write_text("x")
+    elif fallo == "al extraer":
+        casa.binario("tar", "#!/bin/sh\nexit 2\n")
+    elif fallo == "al ponerla":
+        mv = shutil.which("mv")
+        casa.binario("mv", f'#!/bin/sh\ncase "$1" in */nuevo/*) exit 1;; esac\nexec {mv} "$@"\n')
+    else:
+        casa.binario("df", "#!/bin/sh\necho x; echo 'd 1 1 0 0% /'\n")
+
+    with pytest.raises(WieError):
+        copia.restaurar_uno(primero)
+
+    assert (casa.plugin / "a.php").read_text() == "nuevo" and (casa.plugin / "extra.php").exists()
+
+
+@con_sh
+@pytest.mark.parametrize("otro_disco", [False, True])
+@pytest.mark.parametrize("cual", ["restaurar", "restaurar_uno"])
+def test_sh_reponer_pide_lo_que_se_va_a_escribir(casa, monkeypatch, otro_disco, cual):
+    (casa.plugin / "grande").write_bytes(b"x" * 1_000_000)
+    copia = undo.Copia.crear(casa.s, "update")
+    elemento = copia.carpeta("wp-content/plugins/mi plugin's")
+    (casa.plugin / "a.php").write_text("nuevo")
+    # 1700 KB libres: caben 1,5 veces lo que se extrae (1000), no eso más lo que hay.
+    disco = 'case "$*" in *wie-backups*) m=/otro;; *) m=/;; esac' if otro_disco else "m=/"
+    casa.binario("df", f'#!/bin/sh\n{disco}\necho x; echo "d 9 9 1700 0% $m"\n')
+    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+    reponer = copia.restaurar if cual == "restaurar" else partial(copia.restaurar_uno, elemento)
+
+    if otro_disco:  # apartar es copiar: ocupa de verdad
+        with pytest.raises(WieError, match="espacio"):
+            reponer()
+        assert (casa.plugin / "a.php").read_text() == "nuevo"
+    else:  # apartar es renombrar
+        reponer()
+        assert (casa.plugin / "a.php").read_text() == "viejo"
+
+
+@con_sh
+def test_sh_reponer_en_otro_disco_mira_que_quepa_en_el_de_la_web(casa, monkeypatch):
+    (casa.plugin / "grande").write_bytes(b"x" * 1_000_000)
+    copia = undo.Copia.crear(casa.s, "update")
+    elemento = copia.carpeta("wp-content/plugins/mi plugin's")
+    shutil.rmtree(casa.plugin)  # nada que apartar, nada que libere sitio
+    casa.binario("df", '#!/bin/sh\ncase "$*" in *wie-backups*) m=/otro; l=99999;; *) m=/; l=100;; esac\n'
+                 'echo x; echo "d 9 9 $l 0% $m"\n')
+    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+
+    with pytest.raises(WieError, match="disco de la web"):
+        copia.restaurar_uno(elemento)
+
+    assert not casa.plugin.exists()
+
+
+@pytest.mark.parametrize("elemento", [
+    {"tipo": "carpeta", "ruta": "wp-content/plugins/otra", "copia": "9.tar.gz"},  # no es suya
+    {"tipo": "tablas", "tablas": ["wp_options"], "copia": "1.sql.gz"},
+])
+def test_reponer_una_solo_vale_para_carpetas_de_la_copia(elemento):
+    s, copia = _copia()
+    copia.tablas(["wp_options"])
+    copia.carpeta("wp-content/plugins/x")
+    antes = len(s.remoto.llamadas)
+
+    with pytest.raises(WieError):
+        copia.restaurar_uno(elemento)
+
+    assert len(s.remoto.llamadas) == antes
+
+
+@con_sh
+def test_sh_una_carpeta_con_la_copia_ilegible_no_se_apunta(casa, monkeypatch):
+    casa.binario("tar", '#!/bin/sh\ncase "$*" in *-czf*) echo cortado > "$4"; exit 0;; esac\nexit 2\n')
+    monkeypatch.setenv("PATH", f"{casa.binarios}{os.pathsep}{os.environ['PATH']}")
+    copia = undo.Copia.crear(casa.s, "update")
+
+    with pytest.raises(WieError, match="copiar"):
+        copia.carpeta("wp-content/plugins/mi plugin's")
+
+    assert copia.elementos == [] and undo.Copia.listar(casa.s) == []
+
+
 # --- Ficheros de root: nada de lo que escribe el sitio decide qué hace root ---
 
 

@@ -691,7 +691,7 @@
       "tests/test_update.py",
       "tests/test_undo.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E4-T3",

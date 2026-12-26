@@ -1,10 +1,16 @@
-"""`wie update`: plugins, temas y WordPress. Por ahora solo lista lo pendiente."""
+"""`wie update`: plugins, temas y WordPress.
+
+El comando, por ahora, solo lista lo pendiente. `actualizar_uno` actualiza un
+plugin o un tema y lo repone si la web empeora.
+"""
 
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,11 +19,12 @@ import typer
 
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
 from wie.cli import _aviso_echo, _exito_echo, app
-from wie import finding, importar, inspectors, vulnerabilities  # pueden estar a medio importar
+from wie import finding, importar, inspectors, snapshot, vulnerabilities  # quizá a medio importar
 from wie.importar import _ImportarError as WieError  # una sola clase de error
 
 if TYPE_CHECKING:
     from wie.session import Sitio
+    from wie.undo import Copia
 
 _CAMPOS = "name,title,status,version,update,update_version,requires_php"
 # El nombre es el de una carpeta del sitio y acabará en una orden de WP-CLI: una que se
@@ -25,6 +32,9 @@ _CAMPOS = "name,title,status,version,update,update_version,requires_php"
 _NOMBRE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 _VERSION = re.compile(r"\d+(\.\d+)*(-[A-Za-z0-9.]+)?")
 _PHP_PEDIDO = re.compile(r"(\d{1,3})(?:\.(\d{1,3}))?(?!\d)")
+_WP_CLI = re.compile(r"^WP-CLI (\d+)\.", re.MULTILINE)
+# OPcache tarda unos 5 s en ver un fichero cambiado: antes, la web sigue con lo de antes.
+_ESPERA_OPCACHE = 6
 
 # Control de versiones en la carpeta de cada uno (`propia`) o en una superior
 # (`arriba`), como lo busca WP-CLI 3. Solo mira. Sin respuesta: no se sabe.
@@ -50,6 +60,30 @@ P=$(wpx plugin path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
 T=$(wpx theme path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
 """
 
+# Qué carpeta (o fichero) va a cambiar, relativa a la raíz del sitio, y si hay otra
+# actualización en marcha: WordPress ignora un `.maintenance` de más de 10 minutos.
+# Necesita TIPO y S.
+_LOCALIZAR_SCRIPT = r"""
+[ -z "$(find "$R/.maintenance" -prune -mmin -10 2>/dev/null)" ] || printf 'WIE\tmantenimiento\tsi\n'
+D=$(wpx "$TIPO" path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
+D=${D%/}
+case $D in /*) :;; *) D=;; esac
+N=
+if [ -n "$D" ]; then
+  if [ -e "$D/$S" ] || [ -L "$D/$S" ]; then
+    [ "$TIPO" = plugin ] && [ -e "$D/$S.php" ] || N=$S
+  elif [ "$TIPO" = plugin ] && [ -f "$D/$S.php" ]; then N=$S.php
+  fi
+fi
+if [ -n "$N" ]; then
+  case $D in
+    "$R"/*) printf 'WIE\truta\t%s/%s\n' "${D#"$R"/}" "$N";;
+    *) A=$(cd -P "$R" && pwd -P) && B=$(cd -P "$D" && pwd -P) &&
+       case $B in "$A"/*) printf 'WIE\truta\t%s/%s\n' "${B#"$A"/}" "$N";; esac;;
+  esac
+fi
+"""
+
 
 @dataclass
 class Pendiente:
@@ -60,6 +94,13 @@ class Pendiente:
     nueva: str
     salta: str = ""  # por qué no se actualiza; vacío: se puede
     en_git: bool = False  # hay control de versiones en una carpeta superior
+
+
+@dataclass
+class Resultado:
+    estado: str  # "hecho", "repuesto" o "grave" (no se puede dar la web por buena)
+    foto: snapshot.Foto  # la última que vale: la de antes para el siguiente
+    motivo: str = ""  # por qué no está hecho; ya limpio: se muestra entero, sin recortar
 
 
 def _session():
@@ -180,6 +221,168 @@ def pendientes(s: Sitio) -> list[Pendiente]:
             )
         )
     return lista
+
+
+def _wp_cli_3(s: Sitio) -> bool:
+    hecho = inspectors.wordpress._correr(s, f"wpx cli version {importar._WP_RAPIDO}")
+    visto = _WP_CLI.search(hecho[1]) if hecho and not hecho[0] else None
+    if not visto:
+        raise WieError(
+            "no pude saber la versión de WP-CLI, así que no actualizo. Compruébala en el "
+            "servidor con `wp cli version`."
+        )
+    return int(visto[1]) >= 3
+
+
+def _localizar(s: Sitio, p: Pendiente) -> str:
+    """La ruta que hay que copiar antes de actualizar `p`."""
+    variables = f"TIPO={p.tipo}\nS={shlex.quote(p.slug)}\n"
+    hecho = inspectors.wordpress._correr(s, variables + _LOCALIZAR_SCRIPT)
+    datos = importar._parse_claves(hecho[1]) if hecho else {}
+    if "mantenimiento" in datos:
+        raise WieError(
+            "hay un .maintenance reciente: otra actualización está en marcha o se acaba de "
+            "cortar. No toco nada; vuelve a intentarlo en 10 minutos."
+        )
+    if "ruta" not in datos:
+        raise WieError(
+            f"no sé qué copiar antes de actualizar «{p.slug}» (se cortó la conexión, no está, "
+            "hay dos con ese nombre o está fuera de la raíz del sitio): no lo actualizo."
+        )
+    return datos["ruta"]
+
+
+def _lanzar(s: Sitio, orden: str, ruta: str) -> tuple[int, str, str] | None:
+    """La orden de actualizar. El `.maintenance` que escriba se borra en el mismo script,
+    para que pase aunque se corte la conexión; uno de antes que no cambie no es suyo.
+
+    Apunta también lo que aparezca nuevo junto a `ruta` y si `ruta` sigue ahí.
+    """
+    junto = shlex.quote(posixpath.dirname(ruta))
+    return inspectors.wordpress._correr(
+        s,
+        # Lo que dice y si está en vigor: WordPress ignora el de más de 10 minutos.
+        'estado() { [ ! -e "$R/.maintenance" ] || '
+        '{ cksum < "$R/.maintenance"; find "$R/.maintenance" -prune -mmin -10; }; }\n'
+        'M=$(estado)\n'
+        f'D="$R/"{junto}\n'
+        'A=$(ls -A "$D")\n'
+        f"{orden}\nC=$?\n"
+        '[ "$(estado)" = "$M" ] || rm -f "$R/.maintenance"\n'
+        'ls -A "$D" | while IFS= read -r N; do\n'
+        '  printf \'%s\\n\' "$A" | grep -qxF -- "$N" || printf \'\\nWIE\\tnueva\\t%s\\n\' "$N"\n'
+        'done\n'
+        f'Q=no; [ ! -e "$R/"{shlex.quote(ruta)} ] || Q=si\n'
+        "printf '\\nWIE\\tqueda\\t%s\\n' \"$Q\"\n"
+        "(exit $C)",
+    )
+
+
+def _cambiar(s: Sitio, p: Pendiente, ruta: str, opciones: str) -> tuple[str, list[str]] | None:
+    """Actualiza. Devuelve el motivo del fallo ("" si WP-CLI dice que está hecho) y las
+    rutas nuevas que han aparecido; None si la orden no terminó y puede seguir en marcha."""
+    argumentos = f"{p.tipo} update {shlex.quote(p.slug)}{opciones} --format=json"
+    hecho = _lanzar(s, f"wpx {argumentos}", ruta)
+    anterior = ""
+    if hecho and hecho[0] and "Allowed memory size" in hecho[1] + hecho[2]:
+        anterior = hecho[1]
+        php = '$L php -d memory_limit=512M "$WPBIN" --path="$R" $ALLOWROOT'
+        hecho = _lanzar(s, f"{php} {argumentos}", ruta)
+    if hecho is None:
+        return None
+    codigo, salida, errores = hecho
+    marca = "WIE\tnueva\t"
+    nuevas = [
+        posixpath.join(posixpath.dirname(ruta), linea.removeprefix(marca))
+        for linea in f"{anterior}\n{salida}".split("\n")
+        if linea.startswith(marca)
+    ]
+    salida = "\n".join(l for l in salida.split("\n") if not l.startswith(marca))
+    salida, _, queda = salida.rpartition("\nWIE\tqueda\t")
+    if queda.strip() != "si":
+        return "su carpeta ya no está", nuevas
+    wordpress = inspectors.wordpress
+    estados = {
+        wordpress._texto(e.get("name")): e["status"]
+        for e in wordpress._lista(salida, "status") or []
+    }
+    if not codigo and estados.get(p.slug) == "Updated":
+        return "", nuevas
+    fallo = subprocess.CompletedProcess([], codigo, salida, errores)
+    detalle = finding.limpio(importar._detalle(fallo))
+    return f"WP-CLI no lo ha actualizado ({detalle})", nuevas
+
+
+def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto) -> Resultado:
+    """Actualiza un plugin o un tema; si falla o la web empeora, repone su carpeta.
+
+    `WieError`: no se ha actualizado nada. Una vez lanzada la orden, siempre
+    devuelve un `Resultado`. No termina la copia ni vacía la caché.
+    """
+    slug = pendiente.slug
+    if pendiente.tipo not in ("plugin", "theme") or not _NOMBRE.fullmatch(slug) or pendiente.salta:
+        raise WieError(f"«{finding.limpio(slug)}» no se puede actualizar así: no toco nada.")
+    if antes.carga and not any(p.codigo[:1] in ("2", "3") for p in antes.paginas):
+        raise WieError(
+            "la web ya no responde antes de actualizar: no habría con qué comparar, así que no "
+            "toco nada. Arréglala primero; `wie check` dice qué pasa."
+        )
+    opciones = " --include-vcs" if pendiente.en_git and _wp_cli_3(s) else ""
+    ruta = _localizar(s, pendiente)
+    elemento = copia.carpeta(ruta)
+    try:
+        copia.exigir_reponible(elemento)
+    except WieError as exc:
+        raise WieError(
+            f"no podría reponer «{slug}» si la actualización fallara, así que no lo "
+            f"actualizo: {exc}"
+        ) from exc
+    volver = f"`wie undo {s.dominio}` (copia en {finding.limpio(copia.ruta)})"
+    urls = [p.url for p in antes.paginas]
+    try:
+        cambio = _cambiar(s, pendiente, ruta, opciones)
+        if cambio is None:
+            return Resultado(
+                "grave", antes,
+                "la actualización no terminó (se cortó la conexión o tardó demasiado) y puede "
+                "seguir en marcha en el servidor, así que no repongo encima. Espera unos "
+                f"minutos, mira la web y vuelve atrás con {volver}.",
+            )
+        fallo, nuevas = cambio
+        time.sleep(_ESPERA_OPCACHE)
+        despues = snapshot.tomar(s, urls)
+        peor = snapshot.comparar(antes, despues)
+        if not fallo and not peor:
+            return Resultado("hecho", despues)
+        if nuevas:
+            dichas = ", ".join(finding.limpio(n) for n in nuevas)
+            peor.append(f"ha quedado además una carpeta nueva, que no borro: {dichas}")
+        motivo = "; ".join(filter(None, [fallo, *peor]))
+        try:
+            copia.restaurar_uno(elemento)
+        except WieError as exc:
+            return Resultado(
+                "grave", despues,
+                f"{motivo}. Y no pude reponer la versión anterior: {finding.limpio(str(exc))} "
+                f"Vuelve atrás con {volver}.",
+            )
+        time.sleep(_ESPERA_OPCACHE)
+        despues = snapshot.tomar(s, urls)
+        if sigue := snapshot.comparar(antes, despues):
+            return Resultado(
+                "grave", despues,
+                f"{motivo}. He repuesto la versión anterior y sigue mal: {'; '.join(sigue)}. "
+                f"Vuelve atrás con {volver}.",
+            )
+        return Resultado("repuesto", despues, motivo)
+    except KeyboardInterrupt:
+        _aviso_echo(
+            f"Interrumpido: «{slug}» puede haber quedado a medio actualizar o de reponer, y la "
+            "orden puede seguir en el servidor. Espera unos minutos, mira la web y vuelve atrás "
+            f"con {volver}.",
+            err=True,
+        )
+        raise
 
 
 def _mostrar(lista: list[Pendiente]) -> None:
