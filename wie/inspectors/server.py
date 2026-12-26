@@ -17,10 +17,12 @@ if TYPE_CHECKING:
 NOMBRE = "server"
 _LIMITE = 90  # segundos
 
-# Solo cuentan los servicios habilitados: los demás no están o no deben estar.
+# Solo cuentan los servicios habilitados: los demás no están o no deben estar. Un alias
+# no cuenta: `httpd` lo es de `apache2`, que puede estar desactivado, y la unidad real
+# ya está en la lista.
 _SCRIPT = r"""
 habilitado() {
-  case "$(systemctl is-enabled "$1" 2>/dev/null)" in enabled|enabled-runtime|static|alias) return 0;; esac
+  case "$(systemctl is-enabled "$1" 2>/dev/null)" in enabled|enabled-runtime|static) return 0;; esac
   return 1
 }
 for u in nginx apache2 httpd mariadb mysql mysqld redis-server redis valkey-server; do

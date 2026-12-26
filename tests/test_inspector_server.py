@@ -125,6 +125,7 @@ case "$1" in
     case "$2" in
       nginx|mariadb|php8.2-fpm.service|php8.3-fpm.service) echo enabled;;
       apache2|php7.4-fpm.service) echo disabled; exit 1;;
+      httpd) echo alias;;  # de apache2, desactivado
       *) exit 1;;
     esac;;
   list-units)
