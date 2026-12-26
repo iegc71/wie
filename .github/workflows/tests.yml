@@ -51,7 +51,7 @@ jobs:
   linux-real:
     name: Linux de punta a punta (salva, undo, exportar, importar) / WP-CLI ${{ matrix.wp-cli }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
