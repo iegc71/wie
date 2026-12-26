@@ -35,35 +35,47 @@ leer() {
   }'
 }
 """
-# Los `error_log` de los bloques `server` cuyo `server_name` es el dominio, no los de
-# sus vecinos de fichero. «-»: uno de ellos sirve el sitio sin registro propio.
-_BLOQUES = r"""
+# Recorre los bloques `server` de un fichero de nginx, con sus `location`. Quien lo usa
+# define `es_el_sitio(nombre)`, `abre()`, `directiva()` (las palabras en s[1..n]) y
+# `cierra()`, que solo debe decir algo si `mio`: así no cuentan los vecinos de fichero.
+RECORRIDO = r"""
 {
   sub(/#.*/, ""); gsub(/\r/, " "); gsub(/[{};]/, " & ")
   for (i = 1; i <= NF; i++) {
     if ($i == "{") {
       if (!base && n == 1 && s[1] == "server") {
-        base = nivel + 1; mio = redirige = 0; rutas = ""
+        base = nivel + 1; mio = 0; abre()
       }
       nivel++; n = 0
     } else if ($i == "}") {
       if (base && nivel == base) {
-        if (mio && rutas != "") printf "%s", rutas
-        else if (mio && !redirige) print "-"
+        cierra()
         base = 0
       }
       nivel--; n = 0
     } else if ($i == ";") {
       if (base && s[1] == "server_name")
-        for (j = 2; j <= n; j++) if (tolower(s[j]) == D) mio = 1
-      if (base && nivel == base && s[1] == "return") redirige = 1
-      if (base && n > 1 && s[1] == "error_log") {
-        ruta = s[2]; gsub(/["\047]/, "", ruta)
-        if (ruta ~ /^\// && ruta != "/dev/null") rutas = rutas ruta "\n"
-      }
+        for (j = 2; j <= n; j++) if (es_el_sitio(tolower(s[j]))) mio = 1
+      if (base) directiva()
       n = 0
     } else s[++n] = $i
   }
+}
+"""
+# Los `error_log` de los bloques del dominio. «-»: uno sirve el sitio sin registro propio.
+_BLOQUES = RECORRIDO + r"""
+function es_el_sitio(nombre) { return nombre == D }
+function abre() { redirige = 0; rutas = "" }
+function directiva() {
+  if (nivel == base && s[1] == "return") redirige = 1
+  if (n > 1 && s[1] == "error_log") {
+    ruta = s[2]; gsub(/["\047]/, "", ruta)
+    if (ruta ~ /^\// && ruta != "/dev/null") rutas = rutas ruta "\n"
+  }
+}
+function cierra() {
+  if (mio && rutas != "") printf "%s", rutas
+  else if (mio && !redirige) print "-"
 }
 """
 # El registro de WordOps es solo de este sitio («propio»); el del vhost puede ser de

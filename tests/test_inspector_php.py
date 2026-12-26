@@ -189,6 +189,59 @@ def test_tambien_se_busca_en_conf_d(tmp_path):
     assert datos["version"] == "8.4" and datos["vhost"].endswith("conf.d/ejemplo.conf")
 
 
+_AJENO = "server {\n  server_name otro.com;\n  include common/php74.conf;\n}\n"
+_REDIRIGE = """server {
+    listen 80;
+    server_name ejemplo.com www.ejemplo.com;
+    return 301 https://ejemplo.com$request_uri;
+}
+"""
+_ANIDADO = """server {
+    server_name ejemplo.com;
+    location / {
+        location ~ \\.php$ {
+            # fastcgi_pass unix:/run/php/php7.4-fpm.sock;
+            fastcgi_pass unix:/run/php/php8.4-fpm.sock;
+        }
+    }
+}
+"""
+
+
+@_SH
+@pytest.mark.parametrize(
+    "vhost",
+    [
+        _AJENO + _WPFC,
+        _WPFC + _AJENO,
+        _REDIRIGE + _WPFC,
+        _ANIDADO,
+        _AJENO + _ANIDADO,
+        _WPFC.replace("ejemplo.com  www.ejemplo.com;", "www.ejemplo.com;"),
+    ],
+    ids=["ajeno-antes", "ajeno-despues", "redireccion-antes", "anidado", "anidado-tras-ajeno", "www"],
+)
+def test_la_version_sale_de_los_bloques_server_del_sitio(tmp_path, vhost):
+    assert _recoger(tmp_path, vhost=vhost)["version"] == "8.4"
+
+
+@_SH
+def test_si_el_primer_fichero_solo_redirige_se_miran_los_demas(tmp_path):
+    datos = _recoger(tmp_path, vhost=_REDIRIGE, en_conf_d=_SOCKET)
+    assert datos["version"] == "8.4" and datos["vhost"].endswith("conf.d/ejemplo.conf")
+
+
+@_SH
+@pytest.mark.parametrize(
+    "vhost",
+    [_REDIRIGE + _AJENO, _AJENO + _REDIRIGE, _REDIRIGE + _AJENO.replace("otro.com", "blog.ejemplo.com")],
+    ids=["ajeno-despues", "ajeno-antes", "subdominio"],
+)
+def test_nunca_se_da_la_version_de_un_bloque_ajeno(tmp_path, vhost):
+    datos = _recoger(tmp_path, vhost=vhost)
+    assert datos["version"] is None and datos["vhost"].endswith("sites-enabled/ejemplo.com")
+
+
 @_SH
 def test_sin_vhost_o_sin_version_es_desconocido_y_no_se_usa_php_v(tmp_path):
     generico = "server {\n  server_name ejemplo.com;\n  fastcgi_pass unix:/run/php/php-fpm.sock;\n}\n"

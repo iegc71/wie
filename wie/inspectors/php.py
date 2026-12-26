@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 # wie.cli antes que el resto: importar y salva se importan con él entre sí.
 import wie.cli  # noqa: F401
 from wie import finding, importar  # módulos: pueden estar aún a medio importar
+from wie.inspectors import errors
 
 if TYPE_CHECKING:
     from wie.session import Sitio
@@ -28,16 +29,33 @@ FIN_PHP = {
 }
 _URL = "https://endoflife.date/api/v1/products/php/"
 
+# De cada bloque `server` del dominio o de su `www.`: la versión que nombra, o «-».
+_BLOQUES = errors.RECORRIDO + r"""
+function es_el_sitio(nombre) { return nombre == D || nombre == "www." D }
+function abre() { v = "-" }
+function directiva() {
+  for (j = 1; j <= n && v == "-"; j++)
+    if (match(s[j], /php[0-9]\.?[0-9]/)) {
+      v = substr(s[j], RSTART + 3, RLENGTH - 3); sub(/\./, "", v)
+    }
+}
+function cierra() { if (mio) print v }
+"""
 # La versión del sitio es la que usa nginx, no la de la consola. Se busca con comodines
-# y no con `grep -r`, que se salta los enlaces de sites-enabled.
+# y no con `grep -r`, que se salta los enlaces de sites-enabled. Un fichero que no la
+# dice (p. ej. solo redirige) no para la búsqueda.
 _SCRIPT = r"""
 PATH="$PATH:/usr/sbin:/sbin"
-E=$(printf %s "$D" | sed 's/\./\\./g')
-F=$(grep -lE "^[^#]*server_name[^;]*[[:space:]]$E([[:space:];]|$)" \
-  /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null | head -n 1)
-V=
+F=; V=
+for A in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+  [ -f "$A" ] && [ -r "$A" ] || continue
+  B=$(awk -v D="$D" "$BLOQUES" "$A")
+  [ -n "$B" ] || continue
+  V=$(printf '%s\n' "$B" | grep -v '^-$' | head -n 1)
+  if [ -n "$V" ]; then F=$A; break; fi
+  [ -n "$F" ] || F=$A
+done
 if [ -n "$F" ]; then
-  V=$(grep -vE '^[[:space:]]*#' "$F" | grep -oE 'php[0-9]\.?[0-9]' | head -n 1 | tr -d 'php.')
   printf 'WIE\tvhost\t%s\n' "$F"
   printf 'WIE\tversion\t%s\n' "$V"
 fi
@@ -109,7 +127,10 @@ def _user_ini(s: Sitio) -> dict[str, str] | None:
 
 
 def recoger(s: Sitio) -> dict:
-    script = f"D={shlex.quote(s.dominio)}\n{_SCRIPT}{_SCRIPT_ROOT if s.root else ''}{_FIN}"
+    script = (
+        f"D={shlex.quote(s.dominio)}\nBLOQUES={shlex.quote(_BLOQUES)}\n"
+        f"{_SCRIPT}{_SCRIPT_ROOT if s.root else ''}{_FIN}"
+    )
     if s.root:
         r = s.remoto.como_root(script, timeout=_LIMITE)
     else:
