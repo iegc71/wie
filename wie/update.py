@@ -1,8 +1,9 @@
 """`wie update`: plugins, temas y WordPress.
 
-El comando lista lo pendiente, pregunta qué actualizar y va uno a uno con
-`actualizar_uno`, que repone el plugin o el tema si la web empeora. WordPress
-todavía no se actualiza.
+El comando lista lo pendiente, pregunta qué actualizar y va uno a uno:
+`actualizar_uno` repone el plugin o el tema si la web empeora, y
+`actualizar_core`, al final, reinstala la versión anterior de WordPress. Las
+bases de datos de Elementor y WooCommerce se actualizan si se actualizaron ellos.
 """
 
 from __future__ import annotations
@@ -70,11 +71,13 @@ P=$(wpx plugin path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
 T=$(wpx theme path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
 """
 
-# Qué carpeta (o fichero) va a cambiar, relativa a la raíz del sitio, y si hay otra
-# actualización en marcha: WordPress ignora un `.maintenance` de más de 10 minutos.
-# Necesita TIPO y S.
-_LOCALIZAR_SCRIPT = r"""
+# Si hay otra actualización en marcha: WordPress ignora un `.maintenance` de más de 10 minutos.
+_MANTENIMIENTO = r"""
 [ -z "$(find "$R/.maintenance" -prune -mmin -10 2>/dev/null)" ] || printf 'WIE\tmantenimiento\tsi\n'
+"""
+
+# Qué carpeta (o fichero) va a cambiar, relativa a la raíz del sitio. Necesita TIPO y S.
+_LOCALIZAR_SCRIPT = _MANTENIMIENTO + r"""
 D=$(wpx "$TIPO" path --skip-plugins --skip-themes 2>/dev/null | tail -n 1)
 D=${D%/}
 case $D in /*) :;; *) D=;; esac
@@ -107,6 +110,24 @@ mide() {
 """
 
 
+# Para lo que escribe en WordPress o en su base: cortarlo a medias es peor que esperar.
+_LIMITE_ESCRITURA = 1800  # segundos
+_CERROJO = "core_updater.lock"  # la opción con la hora en que empezó una actualización
+_CERROJO_DURA = 15 * 60  # lo que WordPress lo respeta
+# Tras `core update`: si la orden murió (cortada por `timeout`, matada o con un error
+# fatal de PHP) su cerrojo sigue puesto e impide reintentar o reinstalar. Si WP-CLI
+# terminó con un error suyo, no se toca: puede ser el de otra actualización.
+_SOLTAR_CERROJO = (
+    '{ [ "$C" -ne 124 ] && [ "$C" -lt 128 ]; } || '
+    f"wpx option delete {_CERROJO} {importar._WP_RAPIDO} >/dev/null 2>&1\n"
+)
+# La orden que pone al día la base de datos de cada plugin. Cargan los plugins.
+_BASES = {"elementor": "elementor update db", "woocommerce": "wc update"}
+_SUMAS_MAL = re.compile(
+    r"^Warning: File (?:doesn't verify against checksum|doesn't exist):", re.MULTILINE
+)
+
+
 @dataclass
 class Pendiente:
     tipo: str  # "plugin", "theme" o "core"
@@ -124,6 +145,7 @@ class Resultado:
     foto: snapshot.Foto  # la última que vale: la de antes para el siguiente
     motivo: str = ""  # por qué no está hecho; ya limpio: se muestra entero, sin recortar
     en_marcha: bool = False  # la orden no terminó: puede seguir escribiendo en el servidor
+    anterior: str = ""  # solo WordPress: la versión que había justo antes
 
 
 def _session():
@@ -281,16 +303,20 @@ def _wp_cli_3(s: Sitio) -> bool:
     return int(visto[1]) >= 3
 
 
-def _localizar(s: Sitio, p: Pendiente) -> str:
-    """La ruta que hay que copiar antes de actualizar `p`."""
-    variables = f"TIPO={p.tipo}\nS={shlex.quote(p.slug)}\n"
-    hecho = inspectors.wordpress._correr(s, variables + _LOCALIZAR_SCRIPT)
-    datos = importar._parse_claves(hecho[1]) if hecho else {}
+def _exigir_sin_mantenimiento(datos: dict[str, str]) -> None:
     if "mantenimiento" in datos:
         raise WieError(
             "hay un .maintenance reciente: otra actualización está en marcha o se acaba de "
             "cortar. No toco nada; vuelve a intentarlo en 10 minutos."
         )
+
+
+def _localizar(s: Sitio, p: Pendiente) -> str:
+    """La ruta que hay que copiar antes de actualizar `p`."""
+    variables = f"TIPO={p.tipo}\nS={shlex.quote(p.slug)}\n"
+    hecho = inspectors.wordpress._correr(s, variables + _LOCALIZAR_SCRIPT)
+    datos = importar._parse_claves(hecho[1]) if hecho else {}
+    _exigir_sin_mantenimiento(datos)
     if "ruta" not in datos:
         raise WieError(
             f"no sé qué copiar antes de actualizar «{p.slug}» (se cortó la conexión, no está, "
@@ -299,42 +325,61 @@ def _localizar(s: Sitio, p: Pendiente) -> str:
     return datos["ruta"]
 
 
-def _lanzar(s: Sitio, orden: str, ruta: str) -> tuple[int, str, str] | None:
+def _lanzar(
+    s: Sitio, orden: str, ruta: str | None = None, *, largo: bool = False, cerrojo: bool = False
+) -> tuple[int, str, str] | None:
     """La orden de actualizar. El `.maintenance` que escriba se borra en el mismo script,
     para que pase aunque se corte la conexión; uno de antes que no cambie no es suyo.
 
-    Apunta también lo que aparezca nuevo junto a `ruta` y si `ruta` sigue ahí.
+    Con `ruta`, apunta también lo que aparezca nuevo junto a ella y si sigue ahí.
+    Con `largo`, puede durar mucho más. Con `cerrojo` (es `core update`), suelta el suyo
+    si muere.
     """
-    junto = shlex.quote(posixpath.dirname(ruta))
+    mirar = apuntar = ""
+    if ruta is not None:
+        junto = shlex.quote(posixpath.dirname(ruta))
+        mirar = f'D="$R/"{junto}\nA=$(ls -A "$D")\n'
+        apuntar = (
+            'ls -A "$D" | while IFS= read -r N; do\n'
+            '  printf \'%s\\n\' "$A" | grep -qxF -- "$N" || printf \'\\nWIE\\tnueva\\t%s\\n\' "$N"\n'
+            'done\n'
+            f'Q=no; [ ! -e "$R/"{shlex.quote(ruta)} ] || Q=si\n'
+            "printf '\\nWIE\\tqueda\\t%s\\n' \"$Q\"\n"
+        )
+    soltar = _SOLTAR_CERROJO if cerrojo else ""
+    limite = {"limite": _LIMITE_ESCRITURA} if largo else {}
     return inspectors.wordpress._correr(
         s,
         # Lo que dice y si está en vigor: WordPress ignora el de más de 10 minutos.
         'estado() { [ ! -e "$R/.maintenance" ] || '
         '{ cksum < "$R/.maintenance"; find "$R/.maintenance" -prune -mmin -10; }; }\n'
         'M=$(estado)\n'
-        f'D="$R/"{junto}\n'
-        'A=$(ls -A "$D")\n'
-        f"{orden}\nC=$?\n"
+        f"{mirar}{orden}\nC=$?\n{soltar}"
         '[ "$(estado)" = "$M" ] || rm -f "$R/.maintenance"\n'
-        'ls -A "$D" | while IFS= read -r N; do\n'
-        '  printf \'%s\\n\' "$A" | grep -qxF -- "$N" || printf \'\\nWIE\\tnueva\\t%s\\n\' "$N"\n'
-        'done\n'
-        f'Q=no; [ ! -e "$R/"{shlex.quote(ruta)} ] || Q=si\n'
-        "printf '\\nWIE\\tqueda\\t%s\\n' \"$Q\"\n"
-        "(exit $C)",
+        f"{apuntar}(exit $C)",
+        **limite,
     )
+
+
+def _lanzar_wp(
+    s: Sitio, argumentos: str, ruta: str | None = None, **como: bool
+) -> tuple[tuple[int, str, str] | None, str]:
+    """`wpx argumentos`, repetido con más memoria si le faltó. Devuelve también la
+    salida del primer intento, si hubo dos."""
+    hecho = _lanzar(s, f"wpx {argumentos}", ruta, **como)
+    anterior = ""
+    if hecho and hecho[0] and "Allowed memory size" in hecho[1] + hecho[2]:
+        anterior = hecho[1]
+        php = '$L php -d memory_limit=512M "$WPBIN" --path="$R" $ALLOWROOT'
+        hecho = _lanzar(s, f"{php} {argumentos}", ruta, **como)
+    return hecho, anterior
 
 
 def _cambiar(s: Sitio, p: Pendiente, ruta: str, opciones: str) -> tuple[str, list[str]] | None:
     """Actualiza. Devuelve el motivo del fallo ("" si WP-CLI dice que está hecho) y las
     rutas nuevas que han aparecido; None si la orden no terminó y puede seguir en marcha."""
     argumentos = f"{p.tipo} update {shlex.quote(p.slug)}{opciones} --format=json"
-    hecho = _lanzar(s, f"wpx {argumentos}", ruta)
-    anterior = ""
-    if hecho and hecho[0] and "Allowed memory size" in hecho[1] + hecho[2]:
-        anterior = hecho[1]
-        php = '$L php -d memory_limit=512M "$WPBIN" --path="$R" $ALLOWROOT'
-        hecho = _lanzar(s, f"{php} {argumentos}", ruta)
+    hecho, anterior = _lanzar_wp(s, argumentos, ruta)
     if hecho is None:
         return None
     codigo, salida, errores = hecho
@@ -438,6 +483,238 @@ def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot
         raise
 
 
+def _ultima_linea(salida: str) -> str:
+    return salida.strip().split("\n")[-1].strip()
+
+
+def _version_de_partida(s: Sitio, nueva: str) -> str:
+    """La versión de WordPress que hay justo antes, a la que habría que volver."""
+    hecho = inspectors.wordpress._correr(
+        s,
+        _MANTENIMIENTO
+        + f"B=$(wpx option get {_CERROJO} {importar._WP_RAPIDO} 2>/dev/null | tail -n 1)\n"
+        + 'case $B in \'\'|*[!0-9]*) ;; *) '
+        + f'[ $(($(date +%s) - B)) -ge {_CERROJO_DURA} ] || '
+        + "printf 'WIE\\tcerrojo\\tsi\\n';; esac\n"
+        + f"V=$(wpx core version {importar._WP_RAPIDO} 2>/dev/null | tail -n 1)\n"
+        + "printf 'WIE\\tversion\\t%s\\n' \"$V\"",
+    )
+    datos = importar._parse_claves(hecho[1]) if hecho else {}
+    _exigir_sin_mantenimiento(datos)
+    if "cerrojo" in datos:
+        raise WieError(
+            f"hay una actualización de WordPress en marcha, o cortada hace menos de 15 minutos "
+            f"({_CERROJO}): no toco nada. Espera; si seguro que no hay ninguna, en el servidor: "
+            f"`wp option delete {_CERROJO} {importar._WP_RAPIDO}`."
+        )
+    version = datos.get("version", "")
+    if not _VERSION.fullmatch(version):
+        raise WieError(
+            "no pude saber qué versión de WordPress hay, así que no sabría volver a ella: no "
+            "la actualizo."
+        )
+    # Pedir una versión anterior la instalaría encima: WP-CLI no avisa.
+    if vulnerabilities.comparar_versiones(version, nueva) >= 0:
+        raise WieError(f"WordPress ya está en {version}: no toco nada.")
+    return version
+
+
+def _orden_de_reinstalar(version: str) -> str:
+    return f"`wp core update --version={version} --force {importar._WP_RAPIDO}`"
+
+
+def _instalar_core(s: Sitio, version: str, *, exigir_exito: bool) -> str | None:
+    """Instala los ficheros oficiales de `version` y comprueba cómo ha quedado.
+
+    Devuelve "" si está bien, el motivo si no, y None si la orden no terminó y puede
+    seguir en marcha. Sin `exigir_exito` (al reinstalar) decide lo que haya en disco.
+    """
+    argumentos = (
+        f"core update --version={shlex.quote(version)} --force {importar._WP_RAPIDO}"
+    )
+    hecho, _ = _lanzar_wp(s, argumentos, largo=True, cerrojo=True)
+    if hecho is None:
+        return None
+    codigo, salida, errores = hecho
+    detalle = ""
+    if codigo:
+        fallo = subprocess.CompletedProcess([], codigo, salida, errores)
+        detalle = f" (WP-CLI: {finding.limpio(importar._detalle(fallo))})"
+    correr = inspectors.wordpress._correr
+    visto = correr(s, f"wpx core version {importar._WP_RAPIDO}")
+    hay = _ultima_linea(visto[1]) if visto and not visto[0] else ""
+    if hay != version:
+        esta = f"está en {finding.limpio(hay)}" if hay else "no pude saber en cuál está"
+        return f"WordPress no ha quedado en la {version}: {esta}{detalle}"
+    sumas = correr(s, f"wpx core verify-checksums {importar._WP_RAPIDO}")
+    if sumas and _SUMAS_MAL.search(sumas[2]):
+        return f"los ficheros de WordPress {version} no coinciden con los oficiales{detalle}"
+    verificado = sumas is not None and not sumas[0]
+    if codigo and (exigir_exito or not verificado):
+        return f"WP-CLI no ha terminado bien de instalar WordPress {version}{detalle}"
+    if not verificado:
+        _aviso_echo(
+            f"Aviso: no pude comprobar los ficheros de WordPress {version} contra las sumas "
+            "oficiales: solo la versión y la web."
+        )
+    return ""
+
+
+def _base_de_wordpress(s: Sitio) -> str | None:
+    """`core update-db`. Como `_instalar_core`: "", el motivo o None."""
+    hecho, _ = _lanzar_wp(s, f"core update-db {importar._WP_RAPIDO}", largo=True)
+    if hecho is None:
+        return None
+    if not hecho[0]:
+        return ""
+    fallo = subprocess.CompletedProcess([], *hecho)
+    return f"`core update-db` ha fallado ({finding.limpio(importar._detalle(fallo))})"
+
+
+def actualizar_core(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto) -> Resultado:
+    """Actualiza WordPress; si falla, la web empeora o se desactiva un plugin, reinstala
+    la versión que había. `core update-db` corre solo con los ficheros nuevos ya mirados,
+    y otra vez tras reinstalar: `core update` puede haber migrado la base por su cuenta.
+    Las tablas no se restauran aquí: es otra pregunta.
+
+    `WieError`: no se ha cambiado nada. Una vez lanzada la orden, siempre devuelve un
+    `Resultado`. `copia` debe tener ya las tablas: no guarda ficheros de WordPress.
+    """
+    nueva = pendiente.nueva
+    if pendiente.tipo != "core" or not _VERSION.fullmatch(nueva) or pendiente.salta:
+        raise WieError("WordPress no se puede actualizar así: no toco nada.")
+    _exigir_comparable(antes)
+    anterior = _version_de_partida(s, nueva)
+    activos = _activos(s)
+    ficheros = _orden_de_reinstalar(anterior)
+    volver = (
+        f"reinstala los ficheros en el servidor con {ficheros} y, si hace falta, repón la "
+        f"base de datos con `wie undo {s.dominio}` (copia en {finding.limpio(copia.ruta or '')}); "
+        "si WP-CLI responde «Another update is currently in progress» y no hay otra en marcha, "
+        f"quita antes el cerrojo con `wp option delete {_CERROJO} {importar._WP_RAPIDO}`"
+    )
+    urls = [p.url for p in antes.paginas]
+
+    def resultado(estado, foto, motivo="", **otros):
+        return Resultado(estado, foto, motivo, anterior=anterior, **otros)
+
+    def sin_terminar(orden, foto, motivo=""):
+        previo = f"{motivo}. " if motivo else ""
+        return resultado(
+            "grave", foto,
+            f"{previo}{orden} no terminó (se cortó la conexión o tardó demasiado) y puede "
+            "seguir en marcha en el servidor, así que no instalo nada encima. Espera unos "
+            f"minutos, mira la web y, si está mal, {volver}.",
+            en_marcha=True,
+        )
+
+    def mirar() -> tuple[snapshot.Foto, list[str]]:
+        time.sleep(_ESPERA_OPCACHE)
+        despues = snapshot.tomar(s, urls)
+        peor = snapshot.comparar(antes, despues)
+        if apagados := _desactivados(s, activos):
+            peor.append(apagados)
+        return despues, peor
+
+    try:
+        fallo = _instalar_core(s, nueva, exigir_exito=True)
+        if fallo is None:
+            return sin_terminar("la actualización", antes)
+        despues, peor = mirar()
+        if not fallo and not peor:
+            fallo = _base_de_wordpress(s)
+            if fallo is None:
+                return sin_terminar("`core update-db`", despues)
+            despues, peor = mirar()
+            if not fallo and not peor:
+                return resultado("hecho", despues)
+        motivo = "; ".join(filter(None, [fallo, *peor]))
+        # `core update` llama a upgrade.php por HTTP: la base puede haber cambiado siempre.
+        motivo += (
+            f". La base de datos puede haber cambiado: si algo va raro, `wie undo {s.dominio}` "
+            "repone las tablas"
+        )
+
+        vuelta = _instalar_core(s, anterior, exigir_exito=False)
+        if vuelta is None:
+            return sin_terminar(f"reinstalar la {anterior}", despues, motivo)
+        sigue = [vuelta] if vuelta else []
+        if not vuelta:
+            ajuste = _base_de_wordpress(s)
+            if ajuste is None:
+                return sin_terminar("`core update-db`", despues, motivo)
+            if ajuste:
+                sigue.append(ajuste)
+        despues, mal = mirar()
+        sigue += mal
+        if sigue:
+            return resultado(
+                "grave", despues,
+                f"{motivo}. He intentado volver a la {anterior} y sigue mal: {'; '.join(sigue)}. "
+                f"Para arreglarlo, {volver}. Si WordPress no arranca, repón wp-admin y "
+                "wp-includes desde su ZIP oficial.",
+            )
+        return resultado("repuesto", despues, motivo)
+    except KeyboardInterrupt:
+        _aviso_echo(
+            "Interrumpido: WordPress puede haber quedado a medio actualizar o de reinstalar, y "
+            "la orden puede seguir en el servidor. Espera unos minutos, mira la web y, si está "
+            f"mal, {volver}.",
+            err=True,
+        )
+        raise
+
+
+def _actualizar_bases(
+    s: Sitio, resultados: list[tuple[Pendiente, Resultado]]
+) -> tuple[bool, bool]:
+    """Las bases de datos de Elementor y WooCommerce, solo si se han actualizado.
+
+    Devuelve (hay algo que atender, una orden puede seguir en marcha).
+    """
+    slugs = [
+        p.slug for p, r in resultados
+        if p.tipo == "plugin" and r.estado == "hecho" and p.slug in _BASES
+    ]
+    if not slugs:
+        return False, False
+    try:
+        activos = _activos(s)
+    except WieError:
+        _pedir_bases(slugs, "no pude saber si está activo")
+        return True, False
+    atender = False
+    for i, slug in enumerate(slugs):
+        orden = _BASES[slug]
+        if slug not in activos:  # sin cargarlo, su orden no existe
+            _pedir_bases([slug], "está inactivo")
+            continue
+        _secundario_echo(f"Actualizando la base de datos de {slug}…")
+        hecho = inspectors.wordpress._correr(s, f"wpx {orden}", limite=_LIMITE_ESCRITURA)
+        if hecho is None:
+            _aviso_echo(
+                f"`wp {orden}` no terminó y puede seguir en marcha en el servidor: espera unos "
+                "minutos y mira la web."
+            )
+            _pedir_bases(slugs[i + 1:], "no la he lanzado")
+            return True, True
+        if hecho[0]:
+            atender = True
+            fallo = subprocess.CompletedProcess([], *hecho)
+            _pedir_bases([slug], f"ha fallado: {finding.limpio(importar._detalle(fallo))}")
+        else:
+            _exito_echo(f"✓ Base de datos de {slug}")
+    return atender, False
+
+
+def _pedir_bases(slugs: list[str], motivo: str) -> None:
+    for slug in slugs:
+        _aviso_echo(
+            f"Falta la base de datos de {slug} ({motivo}). Cuando puedas, en el servidor: "
+            f"`wp {_BASES[slug]}`."
+        )
+
+
 def _mostrar(lista: list[Pendiente]) -> None:
     """Una fila por pendiente, numeradas. Con `typer.echo`: los corchetes no son formato."""
     filas = [("#", "Qué", "Ahora", "Nueva", "")]
@@ -504,24 +781,33 @@ def _preparar(
     s: Sitio, lista: list[Pendiente]
 ) -> tuple[list[Pendiente], snapshot.Foto, Copia]:
     """Elegir, confirmar, foto y copia de la base de datos. En el sitio no cambia nada."""
-    marcados = _elegir(lista)
-    if any(p.tipo == "core" for p in marcados):
-        _aviso_echo("WordPress: wie todavía no lo actualiza; se queda como está.")
-    elegidos = [p for p in marcados if p.tipo != "core" and not p.salta]
+    elegidos = [p for p in _elegir(lista) if not p.salta]
     if not elegidos:
         _cancelar()
-    # Primero los inactivos, luego los activos y al final los temas.
+    # Primero los inactivos, luego los activos, los temas y al final WordPress.
     activos = _activos(s)
-    elegidos.sort(key=lambda p: (p.tipo == "theme", p.tipo == "plugin" and p.slug in activos))
+    elegidos.sort(
+        key=lambda p: (
+            p.tipo == "core", p.tipo == "theme", p.tipo == "plugin" and p.slug in activos
+        )
+    )
 
     _texto_echo("Se va a actualizar:")
     for p in elegidos:
         _texto_echo(f"  {_nombre(p)}: {finding.limpio(p.ahora)} → {finding.limpio(p.nueva)}")
-    carpetas = "1 carpeta" if len(elegidos) == 1 else f"{len(elegidos)} carpetas"
-    _texto_echo(f"Copia: {carpetas} y la base de datos ({_tamano(s, elegidos)}).")
-    _secundario_echo(
-        "Si uno falla repongo su carpeta; eso no deshace sus cambios en la base de datos."
-    )
+    copiados = [p for p in elegidos if p.tipo != "core"]
+    carpetas = "1 carpeta" if len(copiados) == 1 else f"{len(copiados)} carpetas"
+    que = f"{carpetas} y la base de datos" if copiados else "la base de datos"
+    _texto_echo(f"Copia: {que} ({_tamano(s, copiados)}).")
+    if copiados:
+        _secundario_echo(
+            "Si uno falla repongo su carpeta; eso no deshace sus cambios en la base de datos."
+        )
+    if len(copiados) < len(elegidos):
+        _secundario_echo(
+            "De WordPress no guardo ficheros: si falla, reinstalo los oficiales de la versión "
+            "que hay ahora; eso no deshace sus cambios en la base de datos."
+        )
     if not importar._si("¿Actualizar? [s/n]"):
         _cancelar()
 
@@ -554,8 +840,9 @@ def _recorrer(
     foto = antes
     try:
         for p in elegidos:
+            actualizar = actualizar_core if p.tipo == "core" else actualizar_uno
             try:
-                r = actualizar_uno(s, copia, p, foto)
+                r = actualizar(s, copia, p, foto)
             except WieError as exc:  # de este no se ha cambiado nada
                 sin.append(p)
                 _aviso_echo(f"- {_nombre(p)}: sin actualizar. {_session()._sanear(str(exc))}")
@@ -566,7 +853,8 @@ def _recorrer(
                 _exito_echo(f"✓ {nueva}")
                 foto = r.foto
             elif r.estado == "repuesto":
-                _aviso_echo(f"✗ {nueva}: {r.motivo}. Repuesta la {finding.limpio(p.ahora)}.")
+                repuesta = finding.limpio(r.anterior or p.ahora)
+                _aviso_echo(f"✗ {nueva}: {r.motivo}. Repuesta la {repuesta}.")
                 foto = r.foto
             else:
                 _error_echo(f"✗ {nueva}: {r.motivo}")
@@ -599,11 +887,18 @@ def _terminar(copia: Copia) -> None:
         _aviso_echo(f"Aviso: no pude dar la copia por terminada: {_session()._sanear(str(exc))}")
 
 
-def _ofrecer_vuelta(s: Sitio, copia: Copia, antes: snapshot.Foto, en_marcha: bool) -> bool:
-    """Ofrece restaurar la copia entera, tablas incluidas: por defecto, no. True si lo hace."""
+def _ofrecer_vuelta(
+    s: Sitio, copia: Copia, antes: snapshot.Foto, en_marcha: bool, core: str
+) -> bool:
+    """Ofrece restaurar la copia entera, tablas incluidas: por defecto, no. True si lo hace.
+
+    `core`: la versión de WordPress de antes, si se ha tocado y la copia no la devuelve.
+    """
     elementos = copia.contenido()
     _aviso_echo("Puedes volver atrás del todo: también se deshace lo que había ido bien.")
     undo._resumir(s, copia, elementos)
+    if core:
+        _aviso_echo(_sin_core(core))
     if en_marcha:
         _aviso_echo(
             "La actualización puede seguir en marcha en el servidor: espera unos minutos antes "
@@ -637,6 +932,13 @@ def _ofrecer_vuelta(s: Sitio, copia: Copia, antes: snapshot.Foto, en_marcha: boo
     return True
 
 
+def _sin_core(version: str) -> str:
+    return (
+        "La copia no guarda los ficheros de WordPress: restaurarla no cambia su versión. Para "
+        f"volver a la {version}, en el servidor: {_orden_de_reinstalar(version)}."
+    )
+
+
 def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
     """Pregunta, actualiza, resume y sale con su código."""
     try:
@@ -652,24 +954,50 @@ def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
 
     ultimo = resultados[-1][1]
     grave = ultimo.estado == "grave"
-    if not ultimo.en_marcha:  # si la orden sigue, la copia se queda «en curso»
+    atender, en_marcha = False, ultimo.en_marcha
+    # WordPress actualizado o a medias: `wie undo` no devuelve su versión.
+    core = next(
+        (r.anterior for p, r in resultados if p.tipo == "core" and r.estado != "repuesto"), ""
+    )
+
+    def interrumpido(que: str) -> None:
+        _error_echo(f"Interrumpido: {que}")
+        if core:
+            _aviso_echo(_sin_core(core), err=True)
+
+    if grave:
+        _pedir_bases(
+            [p.slug for p, r in resultados if r.estado == "hecho" and p.slug in _BASES],
+            "no toco nada más con la web mal",
+        )
+    else:
+        try:
+            atender, en_marcha = _actualizar_bases(s, resultados)
+        except KeyboardInterrupt:
+            _apuntar(s, resultados, "interrumpido")
+            interrumpido(
+                "la actualización de una base de datos puede seguir en el servidor. Espera unos "
+                f"minutos, mira la web y, para volver atrás: `wie undo {s.dominio}`."
+            )
+            raise typer.Exit(code=1) from None
+    if not en_marcha:  # si la orden sigue, la copia se queda «en curso»
         _terminar(copia)
     _apuntar(s, resultados)
 
-    atender, peor = False, []
+    peor = []
     try:
         # Con uno grave no se vacía: las páginas guardadas pueden ser lo único que se ve.
         if not grave:
-            atender = undo._vaciar_cache(s, tablas=False)
+            atender = undo._vaciar_cache(s, tablas=False) or atender
             despues = snapshot.tomar(s, [p.url for p in antes.paginas])
             peor = snapshot.comparar(antes, despues)
     except WieError as exc:
         atender = True
         _aviso_echo(f"No pude terminar de comprobar: {_session()._sanear(str(exc))}")
     except KeyboardInterrupt:
-        _error_echo(
-            "Interrumpido: no he terminado de vaciar la caché ni de comprobar la web. Para "
-            f"volver atrás: `wie undo {s.dominio}`."
+        interrumpido(
+            "no he terminado de vaciar la caché ni de comprobar la web. Para volver atrás: "
+            f"`wie undo {s.dominio}`."
         )
         raise typer.Exit(code=1) from None
     for frase in peor:
@@ -685,6 +1013,8 @@ def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
         if n:
             partes.append(f"{texto} {n}")
     _texto_echo(f"{', '.join(partes)}. Volver atrás: wie undo {s.dominio}")
+    if core and not (grave or peor):
+        _secundario_echo(_sin_core(core))
     if grave or cuenta.count("repuesto"):
         _aviso_echo(
             "Reponer una carpeta no deshace los cambios que hiciera en la base de datos. Suele "
@@ -696,7 +1026,7 @@ def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
     restaurada = False
     if grave or peor:
         try:
-            restaurada = _ofrecer_vuelta(s, copia, antes, ultimo.en_marcha)
+            restaurada = _ofrecer_vuelta(s, copia, antes, en_marcha, core)
         except KeyboardInterrupt:
             _error_echo(f"Interrumpido. Repite la vuelta atrás con `wie undo {s.dominio}`.")
             raise typer.Exit(code=1) from None
@@ -716,7 +1046,7 @@ def actualizar_command(
     port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
     as_json: bool = typer.Option(False, "--json", help="Salida JSON; no cambia nada."),
 ) -> None:
-    """Actualiza plugins y temas uno a uno, con confirmación y vuelta atrás."""
+    """Actualiza plugins, temas y WordPress uno a uno, con confirmación y vuelta atrás."""
     with _session().abrir_sitio(
         servidor, sitio, identity, port, comando="update", as_json=as_json, escribe=not as_json
     ) as s:
@@ -740,7 +1070,7 @@ def actualizar_command(
             _exito_echo("Todo al día.")
         else:
             _mostrar(lista)
-            if all(p.salta or p.tipo == "core" for p in lista):
+            if all(p.salta for p in lista):
                 _aviso_echo("wie no puede actualizar nada de esto: no se ha cambiado nada.")
                 raise typer.Exit(code=2)
             _actualizar(s, lista)

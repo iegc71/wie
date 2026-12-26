@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
@@ -483,6 +484,13 @@ case "$1 $2" in
   "plugin update"|"theme update") X="$WEB/wp-content/${1}s/$3"; . "$D/actualizar" ;;
   "post list") ;;
   "eval-file -") cat >/dev/null; echo 'WIE_JSON []' ;;
+  "core version") cat "$D/core_version" ;;
+  "core update") V=${3#--version=}; . "$D/core_actualizar" ;;
+  "core update-db") . "$D/core_bd" ;;
+  "core verify-checksums") . "$D/sumas" ;;
+  "elementor update"|"wc update") . "$D/bd_plugin" ;;
+  "option get") cat "$D/cerrojo" 2>/dev/null || exit 1 ;;  # core_updater.lock
+  "option delete") rm -f "$D/cerrojo" ;;
   "eval "*) if grep -rqs fatal "$WEB/wp-content"; then echo 'PHP Fatal error: x' >&2; exit 255; fi
     echo WIE_CARGA_OK ;;
   *) echo "Error: orden inesperada: $*" >&2; exit 9 ;;
@@ -507,6 +515,13 @@ def _hace(contenido="nueva", estado="Updated", codigo=0, antes=""):
     )
 
 
+# Lo que hace WordPress al instalar la versión $V.
+_CORE = (
+    'echo "$V" > "$D/core_version"; echo "$V" > "$WEB/wp-content/nucleo.php"\n'
+    'echo "Success: WordPress updated successfully."\n'
+)
+
+
 class Web:
     def __init__(self, tmp_path, monkeypatch):
         self.datos = tmp_path / "wp"
@@ -527,6 +542,11 @@ class Web:
         self.dato("ruta_temas", f"{self.temas}\n")
         self.hace(_hace())
         self.pendientes()
+        self.dato("core_version", "6.8\n")
+        self.dato("core_actualizar", _CORE)
+        self.dato("core_bd", 'echo "Success: WordPress database upgraded."\n')
+        self.dato("sumas", 'echo "Success: WordPress installation verifies against checksums."\n')
+        self.dato("bd_plugin", 'echo "Success: ok"\n')
         monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{os.environ['PATH']}")
 
         remoto = _Local("u@vps", [])
@@ -534,8 +554,8 @@ class Web:
         remoto.cfg = str(self.casa / "wp-config.php")
         remoto.wpbin = str(wp)
         self.s = Sitio(remoto=remoto, servidor="u@vps", dominio="ejemplo.com",
-                       info={"home": "https://ejemplo.com"}, permisos={}, ip=None,
-                       wordops=True, root=False)  # sin almacén de root: no hay sudo
+                       info={"home": "https://ejemplo.com", "wp_version": "6.8"},
+                       permisos={}, ip=None, wordops=True, root=False)  # sin almacén de root: no hay sudo
         self.copia = undo.Copia.crear(self.s, "update")
 
     def _rellenar(self, texto):
@@ -918,7 +938,7 @@ def test_lo_que_no_se_puede_copiar_bien_no_se_actualiza(web, tmp_path, caso):
 
 
 @pytest.mark.parametrize("tipo, slug, cambios", [
-    ("core", "core", {}),  # WordPress, todavía no
+    ("core", "core", {}),  # WordPress va por `actualizar_core`
     ("plugin", "--all", {}),
     ("plugin", "../../..", {}),
     ("plugin", "akismet", {"salta": "su carpeta tiene .git"}),
@@ -1254,19 +1274,8 @@ def test_solo_los_elegidos_por_numero(web, comando):
     assert r.stderr.count("del 1 al 3") == 2
 
 
-def test_wordpress_todavia_no_se_actualiza(web, comando):
-    web.pendientes(plugins=("akismet",), temas=(), nucleo=("7.2",))
-
-    r = comando.lanzar("todos", "s")
-
-    assert r.exit_code == 0, r.output
-    assert "todavía no" in r.stdout
-    assert _actualizados(web) == ["akismet"]
-    assert not any(linea.startswith("core update") for linea in web.llamadas())
-
-
 def test_si_solo_hay_lo_que_no_puede_actualizar_no_pregunta(web, comando):
-    web.pendientes(plugins=(), temas=(), nucleo=("7.2",))
+    web.pendientes(plugins=(), temas=(), nucleo=("la de mañana",))
 
     r = comando.lanzar()
 
@@ -1399,3 +1408,439 @@ def test_en_un_multisitio_no_actualiza_pero_json_lista(monkeypatch, falso):
 
         assert r.exit_code == codigo, r.output
     assert not any("plugin update" in orden for orden in falso.llamadas())
+
+
+# --- WordPress y las bases de datos de plugins (E4-T4) ------------------------
+
+_INSTALA_72 = "core update --version=7.2 --force --skip-plugins --skip-themes"
+_REPONE_68 = "core update --version=6.8 --force --skip-plugins --skip-themes"
+_UPDATE_DB = "core update-db --skip-plugins --skip-themes"
+_SOLTAR = "option delete core_updater.lock --skip-plugins --skip-themes"
+# La 7.2 rompe la web; cualquier otra, no.
+_CORE_ROMPE = _CORE + '[ "$V" != 7.2 ] || echo rompe > "$WEB/wp-content/nucleo.php"\n'
+
+
+def _core(web):
+    """Las órdenes que escriben en WordPress, en orden."""
+    return [l for l in web.llamadas() if l.split()[:2] in (["core", "update"], ["core", "update-db"])]
+
+
+def _version(web):
+    return (web.datos / "core_version").read_text().strip()
+
+
+def _solo_core(web, **cambios):
+    web.pendientes(plugins=(), temas=(), nucleo=("7.2",), **cambios)
+
+
+def _actualizar_core(web, antes=None):
+    pendiente = update.Pendiente("core", "core", "WordPress", "6.8", "7.2")
+    antes = antes or snapshot.tomar(web.s)
+    web.copia.tablas(None)
+    return update.actualizar_core(web.s, web.copia, pendiente, antes)
+
+
+def test_wordpress_se_actualiza_el_ultimo(web, comando, tmp_path):
+    web.pendientes(nucleo=("7.2",), inactivos=("otro",))
+
+    r = comando.lanzar("4, 1, 2, 3", "s")
+
+    assert r.exit_code == 0, r.output
+    cambios = [l for l in web.llamadas() if l.split()[1:2] in (["update"], ["update-db"])]
+    assert [l.split()[:3] for l in cambios[:3]] == [
+        ["plugin", "update", "otro"], ["plugin", "update", "akismet"], ["theme", "update", "astra"],
+    ]
+    assert cambios[3:] == [_INSTALA_72, "core update-db --skip-plugins --skip-themes"]
+    assert "✓ WordPress 7.2" in r.stdout and "Hechos 4, repuestos 0" in r.stdout
+    assert "3 carpetas y la base de datos" in r.stdout
+    assert "wp core update --version=6.8 --force" in r.stdout  # `wie undo` no la devuelve
+    assert "core 7.2" in _historial(tmp_path)[0]
+    assert _manifiesto(web)["estado"] == "hecha"
+
+
+def test_solo_wordpress_copia_solo_la_base_de_datos(web, comando):
+    _solo_core(web)
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 0, r.output
+    assert "Copia: la base de datos (3.0 MB)" in r.stdout
+    assert [e["tipo"] for e in _manifiesto(web)["elementos"]] == ["tablas"]
+    assert _version(web) == "7.2"
+    assert not any("elementor" in l or l.startswith("wc ") for l in web.llamadas())
+
+
+def test_si_wordpress_rompe_la_web_reinstala_la_anterior(web, comando, tmp_path):
+    _solo_core(web)
+    web.dato("core_actualizar", _CORE_ROMPE)
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 2, r.output
+    # `core update` ya puede haber migrado la base: se ajusta tras reinstalar.
+    assert _core(web) == [_INSTALA_72, _REPONE_68, _UPDATE_DB]
+    assert "base de datos puede haber cambiado" in r.stdout
+    assert "`wie undo ejemplo.com` repone las tablas" in r.stdout
+    assert _version(web) == "6.8"
+    assert "✗ WordPress 7.2" in r.stdout and "Repuesta la 6.8" in r.stdout
+    assert "responde 500" in r.stdout
+    assert "¿Restaurar" not in r.stdout
+    assert "repuestos: core" in _historial(tmp_path)[0]
+
+
+def test_si_rompe_al_actualizar_la_base_reinstala_y_la_vuelve_a_ajustar(web):
+    web.dato("core_bd", '[ "$(cat "$D/core_version")" != 7.2 ] || '
+             'echo rompe > "$WEB/wp-content/nucleo.php"\n')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "repuesto", r.motivo
+    assert _core(web) == [_INSTALA_72, _UPDATE_DB, _REPONE_68, _UPDATE_DB]
+    assert "base de datos" in r.motivo and "wie undo ejemplo.com" in r.motivo
+    assert not (web.datos / "importado").exists()  # las tablas, solo si se pide
+
+
+def test_si_update_db_falla_no_queda_hecho(web):
+    web.dato("core_bd", '[ "$(cat "$D/core_version")" != 7.2 ] || { echo "Error: x" >&2; exit 1; }\n')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "repuesto", r.motivo
+    assert "update-db" in r.motivo and _version(web) == "6.8"
+
+
+@pytest.mark.parametrize("accion", [
+    'echo "Success: WordPress is up to date."\n',  # dice que bien y no cambia
+    _CORE + "exit 1\n",
+    "exit 1\n",
+])
+def test_wordpress_no_queda_hecho_sin_comprobarlo(web, accion):
+    web.dato("core_actualizar", f'if [ "$V" = 7.2 ]; then\n{accion}else\n{_CORE}fi\n')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "repuesto" and r.motivo
+    assert _core(web) == [_INSTALA_72, _REPONE_68, _UPDATE_DB] and _version(web) == "6.8"
+
+
+_NO_VERIFICA = (
+    'echo "Warning: File doesn\'t verify against checksum: wp-includes/load.php" >&2; exit 1\n'
+)
+
+
+def test_ficheros_que_no_verifican_reinstalan_la_anterior(web):
+    web.dato("sumas", f'if [ "$(cat "$D/core_version")" = 7.2 ]; then {_NO_VERIFICA}fi\n')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "repuesto", r.motivo
+    assert "oficiales" in r.motivo and _version(web) == "6.8"
+
+
+def test_si_la_anterior_tampoco_verifica_es_grave(web):
+    web.dato("sumas", _NO_VERIFICA)
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "grave" and "oficiales" in r.motivo
+
+
+def test_sin_sumas_oficiales_se_avisa_y_no_se_reinstala(web, capsys):
+    web.dato("sumas", 'echo "Error: Couldn\'t get checksums from WordPress.org." >&2; exit 1\n')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "hecho", r.motivo
+    assert _REPONE_68 not in _core(web)
+    assert "no pude comprobar" in capsys.readouterr().out.lower()
+
+
+def test_si_no_se_puede_reinstalar_es_grave_y_dice_como(web):
+    web.dato("core_actualizar", f'if [ "$V" != 7.2 ]; then exit 255; fi\n{_CORE_ROMPE}')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "grave" and not r.en_marcha
+    assert "wp core update --version=6.8 --force" in r.motivo
+    assert "wie undo ejemplo.com" in r.motivo
+
+
+@pytest.mark.parametrize("orden", [_INSTALA_72, "core update-db", _REPONE_68])
+def test_con_una_orden_de_wordpress_sin_terminar_no_se_reinstala_encima(web, orden):
+    if orden == _REPONE_68:
+        web.dato("core_actualizar", _CORE_ROMPE)
+    ejecutar = web.s.remoto.run
+    lanzados = []
+    marca = "core update --version=6.8" if orden == _REPONE_68 else (
+        "core update --version=7.2" if orden == _INSTALA_72 else orden
+    )
+
+    def run(script, **kwargs):
+        lanzados.append(script)
+        if marca in script:
+            ejecutar(script, **kwargs)  # allí sigue
+            return subprocess.CompletedProcess([], 255, "", "")
+        return ejecutar(script, **kwargs)
+
+    antes = snapshot.tomar(web.s)
+    web.s.remoto.run = run
+
+    r = _actualizar_core(web, antes)
+
+    assert r.estado == "grave" and r.en_marcha
+    assert "wp core update --version=6.8 --force" in r.motivo
+    assert [marca in s for s in lanzados].index(True) == max(
+        i for i, s in enumerate(lanzados) if "core update" in s
+    )
+
+
+@pytest.mark.parametrize("version, motivo", [
+    ("7.2", "ya está en"), ("7.3", "ya está en"), ("", "versión"), ("basura", "versión"),
+])
+def test_sin_version_de_partida_clara_no_se_toca_wordpress(web, version, motivo):
+    web.dato("core_version", version + "\n")
+
+    with pytest.raises(WieError, match=motivo):
+        _actualizar_core(web)
+
+    assert _core(web) == []
+
+
+def test_con_mantenimiento_no_se_toca_wordpress(web):
+    antes = snapshot.tomar(web.s)
+    (web.raiz / ".maintenance").write_text("<?php")
+
+    with pytest.raises(WieError, match="maintenance"):
+        _actualizar_core(web, antes)
+
+    assert _core(web) == [] and (web.raiz / ".maintenance").exists()
+
+
+def test_ctrl_c_actualizando_wordpress_dice_como_volver(web, capsys):
+    ejecutar = web.s.remoto.run
+
+    def run(script, **kwargs):
+        if "core update --version" in script:
+            raise KeyboardInterrupt
+        return ejecutar(script, **kwargs)
+
+    antes = snapshot.tomar(web.s)
+    web.s.remoto.run = run
+
+    with pytest.raises(KeyboardInterrupt):
+        _actualizar_core(web, antes)
+
+    dicho = capsys.readouterr().err
+    assert "wp core update --version=6.8 --force" in dicho
+    assert "wie undo ejemplo.com" in dicho and web.copia.ruta in dicho
+
+
+def test_si_empeora_al_final_avisa_de_que_la_copia_no_trae_wordpress(web, comando, monkeypatch):
+    def vaciar(s, poner_prefijo=False, **otros):
+        if not poner_prefijo:
+            (web.raiz / "wp-content" / "resto.php").write_text("rompe")
+        return {"hecho": [], "avisos": [], "portada": "500"}
+
+    monkeypatch.setattr(cache, "vaciar", vaciar)
+    _solo_core(web)
+
+    r = comando.lanzar("todos", "s", "n")
+
+    assert r.exit_code == 2, r.output
+    antes_de_preguntar = r.stdout.split("¿Restaurar")[0].split("Ha empeorado", 1)[1]
+    assert "wp core update --version=6.8 --force" in antes_de_preguntar
+
+
+# Las bases de datos de Elementor y WooCommerce
+
+
+def _con_plugins(web, *nombres, **cambios):
+    for nombre in nombres:
+        (web.plugins / nombre).mkdir(exist_ok=True)
+        (web.plugins / nombre / "a.php").write_text("vieja\n")
+    web.pendientes(plugins=nombres, temas=(), **cambios)
+
+
+def _bases(web):
+    return [l for l in web.llamadas() if l.split()[0] in ("elementor", "wc")]
+
+
+def test_elementor_y_woocommerce_actualizados_actualizan_su_base(web, comando):
+    _con_plugins(web, "elementor", "woocommerce", nucleo=("7.2",))
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 0, r.output
+    assert _bases(web) == ["elementor update db", "wc update"]
+    # Al final, con WordPress ya actualizado.
+    llamadas = web.llamadas()
+    assert llamadas.index(_INSTALA_72) < llamadas.index("elementor update db")
+
+
+@pytest.mark.parametrize("caso", ["sin elegir", "repuesto", "inactivo"])
+def test_sin_actualizar_elementor_no_se_toca_su_base(web, comando, caso):
+    _con_plugins(web, "elementor", "akismet",
+                 inactivos=("elementor",) if caso == "inactivo" else ())
+    if caso == "repuesto":
+        web.hace(_rompe("elementor"))
+
+    r = comando.lanzar("2" if caso == "sin elegir" else "todos", "s")
+
+    assert r.exit_code == (2 if caso == "repuesto" else 0), r.output
+    assert _bases(web) == []
+    if caso == "inactivo":
+        assert "wp elementor update db" in r.stdout
+
+
+def test_con_uno_grave_no_se_tocan_las_bases(web, comando):
+    _con_plugins(web, "elementor", "akismet", inactivos=("elementor",))
+    web.pendientes(plugins=("elementor", "akismet"), temas=())
+    web.hace('[ "$3" != akismet ] || echo rompe > "$WEB/wp-content/resto.php"\n' + _hace())
+
+    r = comando.lanzar("todos", "s", "n")
+
+    assert r.exit_code == 2, r.output
+    assert _actualizados(web) == ["elementor", "akismet"]
+    assert _bases(web) == []
+    assert "wp elementor update db" in r.stdout
+
+
+def test_si_falla_la_base_de_elementor_se_dice(web, comando):
+    _con_plugins(web, "elementor")
+    web.dato("bd_plugin", 'echo "Error: no" >&2; exit 1\n')
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 2, r.output
+    assert "wp elementor update db" in r.stdout and "Error: no" in r.stdout
+
+
+def test_si_la_base_no_termina_la_copia_queda_en_curso(web, comando):
+    _con_plugins(web, "elementor")
+    ejecutar = web.s.remoto.run
+
+    def run(script, **kwargs):
+        if "wpx elementor update db" in script:
+            return subprocess.CompletedProcess([], 255, "", "")
+        return ejecutar(script, **kwargs)
+
+    web.s.remoto.run = run
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 2, r.output
+    assert "puede seguir en marcha" in r.stdout
+    assert _manifiesto(web)["estado"] == "en curso"
+
+
+def test_ctrl_c_en_la_base_dice_como_volver(web, comando, tmp_path):
+    _con_plugins(web, "elementor", nucleo=("7.2",))
+    ejecutar = web.s.remoto.run
+
+    def run(script, **kwargs):
+        if "wpx elementor update db" in script:
+            raise KeyboardInterrupt
+        return ejecutar(script, **kwargs)
+
+    web.s.remoto.run = run
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 1, r.output
+    assert "wie undo ejemplo.com" in r.stderr
+    assert "wp core update --version=6.8 --force" in r.stderr
+    assert "interrumpido" in _historial(tmp_path)[0]
+    assert _manifiesto(web)["estado"] == "en curso"
+
+
+# El cerrojo de WordPress: si `core update` muere a medias, queda 15 minutos
+
+_OTRA = 'echo "Error: Another update is currently in progress." >&2; exit 1'
+# Con el cerrojo puesto, WordPress no instala nada.
+_RESPETA_CERROJO = f'[ ! -e "$D/cerrojo" ] || {{ {_OTRA}; }}\n'
+
+
+@pytest.mark.parametrize("codigo", [124, 137, 255])
+def test_si_core_update_muere_se_suelta_su_cerrojo_y_se_reinstala(web, codigo):
+    web.dato("core_actualizar", (
+        'if [ "$V" = 7.2 ]; then date +%s > "$D/cerrojo"; : > "$D/mezclados"\n'
+        f'echo rompe > "$WEB/wp-content/nucleo.php"; exit {codigo}; fi\n'
+        f'{_RESPETA_CERROJO}rm -f "$D/mezclados"\n{_CORE}'
+    ))
+    web.dato("sumas", f'if [ -e "$D/mezclados" ]; then {_NO_VERIFICA}fi\n')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "repuesto", r.motivo
+    assert _version(web) == "6.8" and not (web.datos / "mezclados").exists()
+    llamadas = web.llamadas()
+    assert llamadas.index(_INSTALA_72) < llamadas.index(_SOLTAR) < llamadas.index(_REPONE_68)
+
+
+def test_el_reintento_con_mas_memoria_no_tropieza_con_su_cerrojo(web):
+    web.binario("php", '#!/bin/sh\nshift 2\nMEM=1 exec "$@"\n')
+    web.dato("core_actualizar", (
+        f'{_RESPETA_CERROJO}if [ -z "$MEM" ]; then date +%s > "$D/cerrojo"\n'
+        'echo "PHP Fatal error: Allowed memory size of 1 bytes" >&2; exit 255; fi\n' + _CORE
+    ))
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "hecho", r.motivo
+    assert _core(web) == [_INSTALA_72, _INSTALA_72, _UPDATE_DB]
+
+
+def test_el_cerrojo_de_otro_proceso_no_se_borra(web):
+    web.dato("core_actualizar", f'date +%s > "$D/cerrojo"; {_OTRA}\n')
+
+    r = _actualizar_core(web)
+
+    assert (web.datos / "cerrojo").exists() and _SOLTAR not in web.llamadas()
+    assert "Another update" in r.motivo
+
+
+def test_con_una_actualizacion_de_wordpress_en_marcha_no_se_toca(web):
+    antes = snapshot.tomar(web.s)
+    web.dato("cerrojo", f"{int(time.time()) - 60}\n")
+
+    with pytest.raises(WieError, match="core_updater.lock"):
+        _actualizar_core(web, antes)
+
+    assert _core(web) == [] and (web.datos / "cerrojo").exists()
+
+
+def test_un_cerrojo_caducado_no_estorba(web):
+    web.dato("cerrojo", f"{int(time.time()) - 3600}\n")
+
+    assert _actualizar_core(web).estado == "hecho"
+
+
+def test_como_volver_dice_como_quitar_el_cerrojo(web):
+    web.dato("core_actualizar", f'if [ "$V" != 7.2 ]; then exit 1; fi\n{_CORE_ROMPE}')
+
+    r = _actualizar_core(web)
+
+    assert r.estado == "grave"
+    assert "Another update is currently in progress" in r.motivo
+    assert "wp option delete core_updater.lock" in r.motivo
+
+
+def test_las_ordenes_de_wordpress_tienen_un_limite_largo(web, comando):
+    _con_plugins(web, "elementor", "woocommerce", nucleo=("7.2",))
+    web.binario("timeout", '#!/bin/sh\nshift 3\nexec "$@"\n')
+    ejecutar = web.s.remoto.run
+    lanzados = []
+
+    def run(script, **kwargs):
+        lanzados.append((script, kwargs.get("timeout")))
+        return ejecutar(script, **kwargs)
+
+    web.s.remoto.run = run
+
+    r = comando.lanzar("todos", "s")
+
+    assert r.exit_code == 0, r.output
+    for marca in ("core update --version=7.2", "core update-db", "wpx elementor update db",
+                  "wpx wc update"):
+        ((script, espera),) = [x for x in lanzados if marca in x[0]]
+        assert 'L="timeout -k 5 1800"' in script and espera > 1800, marca

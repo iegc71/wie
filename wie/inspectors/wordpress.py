@@ -83,10 +83,15 @@ _PARTES = {
 }
 
 
-def _correr(s: Sitio, orden: str) -> tuple[int, str, str] | None:
-    """Código, salida y errores de una orden que llegó a terminar; None si no."""
+def _correr(s: Sitio, orden: str, *, limite: int = _LIMITE) -> tuple[int, str, str] | None:
+    """Código, salida y errores de una orden que llegó a terminar; None si no.
+
+    `limite`: segundos que puede durar; el servidor corta antes que aquí.
+    """
+    if limite != _LIMITE:  # la cabecera ya ha visto si hay `timeout`
+        orden = f'[ -z "$L" ] || L="timeout -k 5 {limite}"\n{orden}'
     try:
-        r = s.remoto.run(f"{_CABECERA}{orden}\n{_FIN}", timeout=_LIMITE + 30)
+        r = s.remoto.run(f"{_CABECERA}{orden}\n{_FIN}", timeout=limite + 30)
     except importar._ImportarError:
         return None
     salida, marca, codigo = r.stdout.rpartition("\nWIE\tfin\t")
