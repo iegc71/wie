@@ -607,7 +607,7 @@
       "wie/inspectors/backups.py",
       "tests/test_inspector_backups.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T10",
