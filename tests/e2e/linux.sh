@@ -62,10 +62,15 @@ base_de_datos() {
   sudo mariadb -e "CREATE DATABASE $1; CREATE USER '$1'@'localhost' IDENTIFIED BY 'solo-ci'; GRANT ALL ON $1.* TO '$1'@'localhost';"
 }
 
+# Con el `tar` del sistema: `wp core download` de WP-CLI 2.12.0 corta las rutas de más de
+# 100 caracteres, y el núcleo queda con ficheros que `wie check` da por alterados.
+curl -fsSL -o "$RUNNER_TEMP/wordpress.tar.gz" https://wordpress.org/latest.tar.gz
+
 crear_sitio() { # carpeta_web  base_de_datos  url  prefijo
   local raiz=$1 bd=$2 url=$3 prefijo=$4
   base_de_datos "$bd"
-  wp core download --path="$raiz" --quiet
+  mkdir -p "$raiz"
+  tar -xzf "$RUNNER_TEMP/wordpress.tar.gz" -C "$raiz" --strip-components=1
   wp config create --path="$raiz" --dbname="$bd" --dbuser="$bd" --dbpass=solo-ci \
     --dbprefix="$prefijo" --quiet
   wp config set DISABLE_WP_CRON true --raw --path="$raiz" --quiet
