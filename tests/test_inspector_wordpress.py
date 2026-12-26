@@ -571,6 +571,20 @@ def test_un_404_de_las_sumas_es_normal_y_no_avisa(tmp_path):
 
 
 @_SH
+def test_un_plugin_sin_version_no_cuenta_como_sumas_que_faltan(tmp_path):
+    # Lo que imprimen WP-CLI 2.12 y 3.0 con un plugin propio sin cabecera `Version`.
+    aviso = (
+        "Warning: Couldn't fetch response from "
+        "https://downloads.wordpress.org/plugin-checksums/propio/.json (HTTP code 434).\n"
+        "Warning: Could not retrieve the checksums for version  of plugin propio, skipping.\n"
+    )
+    datos = _recoger(
+        tmp_path, verify_plugins=("Success: Verified 0 of 1 plugins (1 skipped).\n", aviso, 0)
+    )
+    assert wordpress.interpretar(datos, _HOY) == []
+
+
+@_SH
 def test_que_falten_sumas_no_pierde_los_fallos_encontrados(tmp_path):
     fallos = [{"plugin_name": "hello", "file": "x.php", "message": "File was added"}]
     errores = _SIN_BAJAR["503"] + _SALTADO + "Error: No plugins verified (1 failed, 1 skipped).\n"

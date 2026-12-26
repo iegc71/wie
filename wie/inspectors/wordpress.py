@@ -64,9 +64,10 @@ _MALO = re.compile(
     r"^Warning: File (?:doesn't verify against checksum|should not exist): (.+)$", re.MULTILINE
 )
 
-# Sumas que no se pudieron bajar. Un 404 es lo normal en plugins de pago.
+# Sumas que no se pudieron bajar. Un 404 es lo normal en plugins de pago. Un plugin sin
+# `Version` no tiene sumas que pedir: la URL acaba en `/.json` y responden 434.
 _SIN_SUMAS = re.compile(
-    r"^Warning: (?:Failed to get url |Couldn't fetch response .*\(HTTP code (?!404\)))",
+    r"^Warning: (?!.*/\.json)(?:Failed to get url |Couldn't fetch response .*\(HTTP code (?!404\)))",
     re.MULTILINE,
 )
 

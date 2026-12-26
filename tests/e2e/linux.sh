@@ -292,8 +292,6 @@ sudo ln -sfn "/run/php/php$PHP_V-fpm.sock" /run/php/wie-php7.4-fpm.sock
 web200 prueba.test
 
 paso "check: un sitio sano no tiene hallazgos altos falsos ni nada sin revisar"
-# Diagnóstico temporal: qué dice WP-CLI de las sumas de los plugins.
-wpp plugin verify-checksums --all --strict --format=json --skip-plugins --skip-themes || true
 rc=0
 wie check "$DESTINO" prueba.test -i "$CLAVE" --json >sano.json || rc=$?
 cat sano.json
