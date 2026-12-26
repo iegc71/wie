@@ -1652,3 +1652,4 @@ from wie import sites as _sites  # noqa: E402,F401
 from wie import undo as _undo  # noqa: E402,F401
 from wie import cache as _cache  # noqa: E402,F401
 from wie import check as _check  # noqa: E402,F401
+from wie import update as _update  # noqa: E402,F401
