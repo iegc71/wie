@@ -584,7 +584,7 @@
       "wie/inspectors/ssl_dns.py",
       "tests/test_inspector_ssl.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T9",
