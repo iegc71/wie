@@ -7,6 +7,6 @@ scripts y devuelve texto y números, sin opinar, e
 tiene sentido cuando WordPress no carga.
 """
 
-from wie.inspectors import cron, database, php, server, web, wordpress
+from wie.inspectors import cron, database, errors, php, server, web, wordpress
 
-INSPECTORES = [server, php, wordpress, database, cron, web]
+INSPECTORES = [server, php, wordpress, database, cron, errors, web]

@@ -557,7 +557,7 @@
       "wie/inspectors/errors.py",
       "tests/test_inspector_errors.py"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E3-T8",
