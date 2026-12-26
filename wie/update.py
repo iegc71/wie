@@ -4,6 +4,9 @@ El comando lista lo pendiente, pregunta qué actualizar y va uno a uno:
 `actualizar_uno` repone el plugin o el tema si la web empeora, y
 `actualizar_core`, al final, reinstala la versión anterior de WordPress. Las
 bases de datos de Elementor y WooCommerce se actualizan si se actualizaron ellos.
+
+`--only` y `--minor` acortan la lista. `--version` cambia un solo elemento a una
+versión exacta, también anterior: los plugins y temas, con la de wordpress.org.
 """
 
 from __future__ import annotations
@@ -217,23 +220,61 @@ def _mirar_versiones(s: Sitio, lista: list[Pendiente]) -> None:
             p.salta = "no pude comprobar si está bajo control de versiones"
 
 
-def pendientes(s: Sitio) -> list[Pendiente]:
-    """Plugins, temas y WordPress con versión nueva, en ese orden. Solo lectura."""
+def _instalados(s: Sitio, solo: list[str] | None) -> dict[str, list[dict[str, str]]]:
+    """Todos los plugins y temas. `WieError` si `solo` nombra algo que no está."""
     listados = {
         tipo: _listado(s, que, f"{tipo} list --fields={_CAMPOS}", "name")
         for tipo, que in (("plugin", "la lista de plugins"), ("theme", "la lista de temas"))
     }
-    nucleo = _listado(s, "las actualizaciones de WordPress", "core check-update", "version")
+    hay = {"core"} | {e["name"] for elementos in listados.values() for e in elementos}
+    if faltan := [n for n in solo or () if n not in hay]:
+        raise WieError(
+            f"no está instalado: {', '.join(faltan)}. No toco nada. Escribe el nombre de su "
+            "carpeta (en el servidor, `wp plugin list` y `wp theme list`) o `core` para "
+            "WordPress."
+        )
+    return listados
 
-    lista, pedidos = [], []
+
+def _es_menor(ahora: str, nueva: str) -> bool:
+    """¿Las dos son de la misma rama X.Y? 5.3 → 5.3.4, sí; a 5.4 o a 6.0, no.
+
+    Si alguna no se entiende, no.
+    """
+    if not (_VERSION.fullmatch(ahora) and _VERSION.fullmatch(nueva)):
+        return False
+    ramas = (".".join(v.partition("-")[0].split(".")[:2]) for v in (ahora, nueva))
+    return not vulnerabilities.comparar_versiones(*ramas)
+
+
+def pendientes(
+    s: Sitio, solo: list[str] | None = None, *, menores: bool = False
+) -> list[Pendiente]:
+    """Plugins, temas y WordPress con versión nueva, en ese orden. Solo lectura.
+
+    Con `solo`, nada más los nombrados (`core` es WordPress). Con `menores`, nada más
+    lo que no cambia de rama; en WordPress, la mayor versión de la suya.
+    """
+    listados = _instalados(s, solo)
+    nucleo = []
+    if not solo or "core" in solo:
+        nucleo = _listado(s, "las actualizaciones de WordPress", "core check-update", "version")
+
+    lista, pedidos, fuera = [], [], []
     for tipo, elementos in listados.items():
         for e in elementos:
             if e.get("update") not in ("available", "unavailable"):
+                continue
+            # `core` es WordPress, no un plugin que se llame así.
+            if solo and (e["name"] == "core" or e["name"] not in solo):
                 continue
             p = Pendiente(
                 tipo, e["name"], e.get("title", ""), e.get("version", ""),
                 e.get("update_version", ""),
             )
+            if menores and not _es_menor(p.ahora, p.nueva):
+                fuera.append(p)
+                continue
             if not _NOMBRE.fullmatch(p.slug):
                 p.salta = "nombre de carpeta raro: actualízalo a mano"
             elif e["update"] == "unavailable":
@@ -258,14 +299,53 @@ def pendientes(s: Sitio) -> list[Pendiente]:
     if nucleo:
         versiones = [e["version"] for e in nucleo]
         validas = [v for v in versiones if _VERSION.fullmatch(v)]
-        lista.append(
-            Pendiente(
-                "core", "core", "WordPress", s.info.get("wp_version") or "?",
-                vulnerabilities.ordenar(validas or versiones)[-1],
-                "" if validas else "no entiendo la versión que ofrece WordPress",
-            )
+        p = Pendiente(
+            "core", "core", "WordPress", s.info.get("wp_version") or "?",
+            vulnerabilities.ordenar(validas or versiones)[-1],
+            "" if validas else "no entiendo la versión que ofrece WordPress",
         )
+        rama = [v for v in validas if _es_menor(p.ahora, v)] if menores else []
+        if rama:
+            p.nueva = vulnerabilities.ordenar(rama)[-1]
+        (fuera if menores and not rama else lista).append(p)
+
+    if fuera:
+        dichos = ", ".join(
+            f"{_nombre(p)} {finding.limpio(p.ahora) or '-'} → {finding.limpio(p.nueva) or '-'}"
+            for p in fuera
+        )
+        _aviso_echo(f"Fuera por --minor: {dichos}", err=True)
+    vistos = {p.slug for p in [*lista, *fuera]}
+    if sin := [finding.limpio(n) for n in solo or () if n not in vistos]:
+        _aviso_echo(f"Sin nada pendiente: {', '.join(sin)}.", err=True)
     return lista
+
+
+def version_pedida(s: Sitio, nombre: str, version: str) -> list[Pendiente]:
+    """Lo de `--version`: ese plugin, tema o WordPress en esa versión, tenga o no algo
+    pendiente. Vacía si ya está en ella. Solo lectura.
+    """
+    if nombre == "core":
+        p = Pendiente("core", "core", "WordPress", s.info.get("wp_version") or "?", version)
+    else:
+        listados = _instalados(s, [nombre])
+        hay = [(tipo, e) for tipo, es in listados.items() for e in es if e["name"] == nombre]
+        sueltos = [(t, e) for t, e in hay if e.get("status") not in ("must-use", "dropin")]
+        if len(sueltos) > 1:
+            raise WieError(
+                f"«{nombre}» es a la vez un plugin y un tema: no sé cuál quieres cambiar, así "
+                "que no toco nada. Hazlo a mano."
+            )
+        tipo, e = (sueltos or hay)[0]
+        p = Pendiente(tipo, nombre, e.get("title", ""), e.get("version", ""), version)
+        if not sueltos:
+            p.salta = "es un must-use o un drop-in: cámbialo a mano"
+        elif not _NOMBRE.fullmatch(nombre):
+            p.salta = "nombre de carpeta raro: cámbialo a mano"
+    if p.ahora and not vulnerabilities.comparar_versiones(p.ahora, version):
+        return []
+    _mirar_versiones(s, [p])
+    return [p]
 
 
 def _activos(s: Sitio) -> set[str]:
@@ -375,10 +455,35 @@ def _lanzar_wp(
     return hecho, anterior
 
 
-def _cambiar(s: Sitio, p: Pendiente, ruta: str, opciones: str) -> tuple[str, list[str]] | None:
-    """Actualiza. Devuelve el motivo del fallo ("" si WP-CLI dice que está hecho) y las
-    rutas nuevas que han aparecido; None si la orden no terminó y puede seguir en marcha."""
-    argumentos = f"{p.tipo} update {shlex.quote(p.slug)}{opciones} --format=json"
+def _fallo_al_instalar(s: Sitio, p: Pendiente, codigo: int, salida: str, errores: str) -> str:
+    """Tras `install --version`: "" si ha quedado esa versión; si no, el motivo. Se
+    pregunta qué hay: que WP-CLI salga con 0 no lo dice."""
+    pedida = finding.limpio(p.nueva)
+    if codigo:
+        fallo = subprocess.CompletedProcess([], codigo, salida, errores)
+        return f"WP-CLI no ha instalado la {pedida} ({finding.limpio(importar._detalle(fallo))})"
+    hecho = inspectors.wordpress._correr(
+        s, f"wpx {p.tipo} get {shlex.quote(p.slug)} --field=version {importar._WP_RAPIDO}"
+    )
+    hay = _ultima_linea(hecho[1]) if hecho and not hecho[0] else ""
+    if not hay:
+        return f"no pude comprobar que haya quedado la {pedida}"
+    if vulnerabilities.comparar_versiones(hay, p.nueva):
+        return f"no ha quedado en la {pedida}: está en {finding.limpio(hay)}"
+    return ""
+
+
+def _cambiar(
+    s: Sitio, p: Pendiente, ruta: str, opciones: str, exacta: bool
+) -> tuple[str, list[str]] | None:
+    """Actualiza o, con `exacta`, instala `p.nueva`. Devuelve el motivo del fallo ("" si
+    está hecho) y las rutas nuevas que han aparecido; None si la orden no terminó y puede
+    seguir en marcha."""
+    slug = shlex.quote(p.slug)
+    if exacta:
+        argumentos = f"{p.tipo} install {slug} --version={shlex.quote(p.nueva)} --force"
+    else:
+        argumentos = f"{p.tipo} update {slug}{opciones} --format=json"
     hecho, anterior = _lanzar_wp(s, argumentos, ruta)
     if hecho is None:
         return None
@@ -393,6 +498,8 @@ def _cambiar(s: Sitio, p: Pendiente, ruta: str, opciones: str) -> tuple[str, lis
     salida, _, queda = salida.rpartition("\nWIE\tqueda\t")
     if queda.strip() != "si":
         return "su carpeta ya no está", nuevas
+    if exacta:
+        return _fallo_al_instalar(s, p, codigo, salida, errores), nuevas
     wordpress = inspectors.wordpress
     estados = {
         wordpress._texto(e.get("name")): e["status"]
@@ -405,19 +512,34 @@ def _cambiar(s: Sitio, p: Pendiente, ruta: str, opciones: str) -> tuple[str, lis
     return f"WP-CLI no lo ha actualizado ({detalle})", nuevas
 
 
-def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto) -> Resultado:
+def actualizar_uno(
+    s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto, *, exacta: bool = False
+) -> Resultado:
     """Actualiza un plugin o un tema; si falla, la web empeora o se desactiva un plugin
     que estaba activo, repone su carpeta. Nunca activa ni desactiva nada.
+
+    Con `exacta`, instala `pendiente.nueva` desde wordpress.org en vez de la última.
 
     `WieError`: no se ha actualizado nada. Una vez lanzada la orden, siempre
     devuelve un `Resultado`. No termina la copia ni vacía la caché.
     """
     slug = pendiente.slug
-    if pendiente.tipo not in ("plugin", "theme") or not _NOMBRE.fullmatch(slug) or pendiente.salta:
+    if (
+        pendiente.tipo not in ("plugin", "theme")
+        or not _NOMBRE.fullmatch(slug)
+        or pendiente.salta
+        or (exacta and not _VERSION.fullmatch(pendiente.nueva))
+    ):
         raise WieError(f"«{finding.limpio(slug)}» no se puede actualizar así: no toco nada.")
     _exigir_comparable(antes)
-    opciones = " --include-vcs" if pendiente.en_git and _wp_cli_3(s) else ""
+    # `install` no conoce `--include-vcs`.
+    opciones = " --include-vcs" if pendiente.en_git and not exacta and _wp_cli_3(s) else ""
     ruta = _localizar(s, pendiente)
+    if exacta and pendiente.tipo == "plugin" and ruta.endswith(f"/{slug}.php"):
+        raise WieError(
+            f"«{slug}» es un plugin de un solo fichero: pedir una versión suya a wordpress.org "
+            "podría instalar otro distinto. No lo toco; cámbialo a mano."
+        )
     activos = _activos(s)
     elemento = copia.carpeta(ruta)
     try:
@@ -430,7 +552,7 @@ def actualizar_uno(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot
     volver = f"`wie undo {s.dominio}` (copia en {finding.limpio(copia.ruta)})"
     urls = [p.url for p in antes.paginas]
     try:
-        cambio = _cambiar(s, pendiente, ruta, opciones)
+        cambio = _cambiar(s, pendiente, ruta, opciones, exacta)
         if cambio is None:
             return Resultado(
                 "grave", antes,
@@ -487,7 +609,7 @@ def _ultima_linea(salida: str) -> str:
     return salida.strip().split("\n")[-1].strip()
 
 
-def _version_de_partida(s: Sitio, nueva: str) -> str:
+def _version_de_partida(s: Sitio, nueva: str, exacta: bool) -> str:
     """La versión de WordPress que hay justo antes, a la que habría que volver."""
     hecho = inspectors.wordpress._correr(
         s,
@@ -513,8 +635,9 @@ def _version_de_partida(s: Sitio, nueva: str) -> str:
             "no pude saber qué versión de WordPress hay, así que no sabría volver a ella: no "
             "la actualizo."
         )
-    # Pedir una versión anterior la instalaría encima: WP-CLI no avisa.
-    if vulnerabilities.comparar_versiones(version, nueva) >= 0:
+    # Pedir una versión anterior la instalaría encima y WP-CLI no avisa: solo con `--version`.
+    comparada = vulnerabilities.comparar_versiones(version, nueva)
+    if comparada == 0 or (comparada > 0 and not exacta):
         raise WieError(f"WordPress ya está en {version}: no toco nada.")
     return version
 
@@ -571,11 +694,14 @@ def _base_de_wordpress(s: Sitio) -> str | None:
     return f"`core update-db` ha fallado ({finding.limpio(importar._detalle(fallo))})"
 
 
-def actualizar_core(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto) -> Resultado:
+def actualizar_core(
+    s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapshot.Foto, *, exacta: bool = False
+) -> Resultado:
     """Actualiza WordPress; si falla, la web empeora o se desactiva un plugin, reinstala
     la versión que había. `core update-db` corre solo con los ficheros nuevos ya mirados,
     y otra vez tras reinstalar: `core update` puede haber migrado la base por su cuenta.
-    Las tablas no se restauran aquí: es otra pregunta.
+    Las tablas no se restauran aquí: es otra pregunta. Con `exacta`, `pendiente.nueva`
+    puede ser anterior a la que hay.
 
     `WieError`: no se ha cambiado nada. Una vez lanzada la orden, siempre devuelve un
     `Resultado`. `copia` debe tener ya las tablas: no guarda ficheros de WordPress.
@@ -584,7 +710,7 @@ def actualizar_core(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapsho
     if pendiente.tipo != "core" or not _VERSION.fullmatch(nueva) or pendiente.salta:
         raise WieError("WordPress no se puede actualizar así: no toco nada.")
     _exigir_comparable(antes)
-    anterior = _version_de_partida(s, nueva)
+    anterior = _version_de_partida(s, nueva, exacta)
     activos = _activos(s)
     ficheros = _orden_de_reinstalar(anterior)
     volver = (
@@ -665,6 +791,20 @@ def actualizar_core(s: Sitio, copia: Copia, pendiente: Pendiente, antes: snapsho
         raise
 
 
+def _baja(p: Pendiente) -> bool:
+    """¿Se pide una versión anterior a la que hay? Solo pasa con `--version`."""
+    return vulnerabilities.comparar_versiones(p.nueva, p.ahora) < 0
+
+
+def _con_base(resultados: list[tuple[Pendiente, Resultado]]) -> list[str]:
+    """Los plugins actualizados que tienen que poner al día su base de datos. Al bajar
+    de versión no hay nada que poner al día."""
+    return [
+        p.slug for p, r in resultados
+        if p.tipo == "plugin" and r.estado == "hecho" and p.slug in _BASES and not _baja(p)
+    ]
+
+
 def _actualizar_bases(
     s: Sitio, resultados: list[tuple[Pendiente, Resultado]]
 ) -> tuple[bool, bool]:
@@ -672,10 +812,7 @@ def _actualizar_bases(
 
     Devuelve (hay algo que atender, una orden puede seguir en marcha).
     """
-    slugs = [
-        p.slug for p, r in resultados
-        if p.tipo == "plugin" and r.estado == "hecho" and p.slug in _BASES
-    ]
+    slugs = _con_base(resultados)
     if not slugs:
         return False, False
     try:
@@ -778,10 +915,13 @@ def _tamano(s: Sitio, elegidos: list[Pendiente]) -> str:
 
 
 def _preparar(
-    s: Sitio, lista: list[Pendiente]
+    s: Sitio, lista: list[Pendiente], exacta: bool
 ) -> tuple[list[Pendiente], snapshot.Foto, Copia]:
-    """Elegir, confirmar, foto y copia de la base de datos. En el sitio no cambia nada."""
-    elegidos = [p for p in _elegir(lista) if not p.salta]
+    """Elegir, confirmar, foto y copia de la base de datos. En el sitio no cambia nada.
+
+    Con `exacta` no hay que elegir: ya se ha nombrado el único.
+    """
+    elegidos = [p for p in (lista if exacta else _elegir(lista)) if not p.salta]
     if not elegidos:
         _cancelar()
     # Primero los inactivos, luego los activos, los temas y al final WordPress.
@@ -808,6 +948,15 @@ def _preparar(
             "De WordPress no guardo ficheros: si falla, reinstalo los oficiales de la versión "
             "que hay ahora; eso no deshace sus cambios en la base de datos."
         )
+    if exacta and copiados:
+        _secundario_echo(
+            "Se descarga de wordpress.org y sustituye la que hay: si no se publica allí (de "
+            "pago o propio), responde «n»."
+        )
+    if exacta and _baja(elegidos[0]):
+        _aviso_echo(
+            "Es una versión anterior: lo que la de ahora cambió en la base de datos se queda."
+        )
     if not importar._si("¿Actualizar? [s/n]"):
         _cancelar()
 
@@ -833,7 +982,7 @@ def _apuntar(s: Sitio, resultados: list[tuple[Pendiente, Resultado]], extra: str
 
 
 def _recorrer(
-    s: Sitio, copia: Copia, elegidos: list[Pendiente], antes: snapshot.Foto
+    s: Sitio, copia: Copia, elegidos: list[Pendiente], antes: snapshot.Foto, exacta: bool
 ) -> tuple[list[tuple[Pendiente, Resultado]], list[Pendiente]]:
     """Uno a uno hasta el final o hasta uno `grave`. Devuelve (resultados, sin actualizar)."""
     resultados, sin = [], []
@@ -842,7 +991,7 @@ def _recorrer(
         for p in elegidos:
             actualizar = actualizar_core if p.tipo == "core" else actualizar_uno
             try:
-                r = actualizar(s, copia, p, foto)
+                r = actualizar(s, copia, p, foto, exacta=exacta)
             except WieError as exc:  # de este no se ha cambiado nada
                 sin.append(p)
                 _aviso_echo(f"- {_nombre(p)}: sin actualizar. {_session()._sanear(str(exc))}")
@@ -939,14 +1088,14 @@ def _sin_core(version: str) -> str:
     )
 
 
-def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
+def _actualizar(s: Sitio, lista: list[Pendiente], exacta: bool) -> None:
     """Pregunta, actualiza, resume y sale con su código."""
     try:
-        elegidos, antes, copia = _preparar(s, lista)
+        elegidos, antes, copia = _preparar(s, lista, exacta)
     except KeyboardInterrupt:
         _aviso_echo("Interrumpido: no se ha actualizado nada.")
         raise typer.Exit(code=2) from None
-    resultados, sin = _recorrer(s, copia, elegidos, antes)
+    resultados, sin = _recorrer(s, copia, elegidos, antes, exacta)
     if not resultados:
         _terminar(copia)
         _aviso_echo("No se ha actualizado nada.")
@@ -966,10 +1115,7 @@ def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
             _aviso_echo(_sin_core(core), err=True)
 
     if grave:
-        _pedir_bases(
-            [p.slug for p, r in resultados if r.estado == "hecho" and p.slug in _BASES],
-            "no toco nada más con la web mal",
-        )
+        _pedir_bases(_con_base(resultados), "no toco nada más con la web mal")
     else:
         try:
             atender, en_marcha = _actualizar_bases(s, resultados)
@@ -1038,19 +1184,62 @@ def _actualizar(s: Sitio, lista: list[Pendiente]) -> None:
     raise typer.Exit(code=2 if mal else 0)
 
 
+def _opciones(only: list[str] | None, minor: bool, version: str | None) -> list[str] | None:
+    """Los nombres de `--only`; None sin él. `ValueError` si las opciones no cuadran."""
+    nombres = None
+    if only:
+        nombres = list(dict.fromkeys(n.strip() for n in ",".join(only).split(",") if n.strip()))
+        if not nombres:
+            raise ValueError("--only está vacío: escribe los nombres separados por comas.")
+    if version is not None:
+        if len(nombres or ()) != 1:
+            raise ValueError(
+                "--version necesita exactamente un --only, por ejemplo "
+                "`--only akismet --version 5.3`."
+            )
+        if minor:
+            raise ValueError("--version ya dice la versión: quita --minor.")
+        if not _VERSION.fullmatch(version):
+            raise ValueError(
+                f"--version «{finding.limpio(version)}» no parece una versión: escribe algo como 5.3.4."
+            )
+    return nombres
+
+
 @app.command("update")
 def actualizar_command(
     servidor: str = typer.Argument(None, help="Acceso SSH al VPS: usuario@IP o alias de ~/.ssh/config."),
     sitio: str = typer.Argument(None, help="Dominio del sitio; si falta, se pregunta."),
     identity: Path = typer.Option(None, "-i", "--identity", help="Clave privada SSH."),
     port: int = typer.Option(None, "-p", "--port", help="Puerto SSH.", min=1, max=65535),
+    only: list[str] = typer.Option(
+        None, "--only", help="Solo estos plugins o temas, separados por comas; `core` es WordPress."
+    ),
+    minor: bool = typer.Option(
+        False, "--minor", help="Solo versiones menores: de 5.3 a 5.3.4, no a 5.4 ni a 6.0."
+    ),
+    version: str = typer.Option(
+        None, "--version", help="Versión exacta de un único --only; también para bajar."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Salida JSON; no cambia nada."),
 ) -> None:
     """Actualiza plugins, temas y WordPress uno a uno, con confirmación y vuelta atrás."""
+    try:
+        nombres = _opciones(only, minor, version)  # antes de conectar
+    except ValueError as exc:
+        if as_json:
+            _session().emitir("update", error=str(exc))
+        else:
+            _error_echo(f"Error: {exc}")
+        raise typer.Exit(code=1) from None
     with _session().abrir_sitio(
         servidor, sitio, identity, port, comando="update", as_json=as_json, escribe=not as_json
     ) as s:
-        lista = pendientes(s)
+        exacta = version is not None
+        if exacta:
+            lista = version_pedida(s, nombres[0], version)
+        else:
+            lista = pendientes(s, nombres, menores=minor)
         if any(p.en_git for p in lista):
             _aviso_echo(
                 "Aviso: hay control de versiones en una carpeta superior: actualizar dejará "
@@ -1066,11 +1255,14 @@ def actualizar_command(
                     for p in lista
                 ],
             )
+        elif not lista and exacta:
+            que = "WordPress" if nombres == ["core"] else finding.limpio(nombres[0])
+            _exito_echo(f"{que} ya está en la {version}: no hay nada que cambiar.")
         elif not lista:
-            _exito_echo("Todo al día.")
+            _exito_echo("Nada que actualizar." if nombres or minor else "Todo al día.")
         else:
             _mostrar(lista)
             if all(p.salta for p in lista):
                 _aviso_echo("wie no puede actualizar nada de esto: no se ha cambiado nada.")
                 raise typer.Exit(code=2)
-            _actualizar(s, lista)
+            _actualizar(s, lista, exacta)

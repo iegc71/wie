@@ -482,6 +482,8 @@ case "$1 $2" in
   "db export") echo 'INSERT 1;'; echo '-- Dump completed on hoy' ;;
   "db import") [ ! -e "$D/import_mal" ] || exit 1; cat > "$D/importado" ;;
   "plugin update"|"theme update") X="$WEB/wp-content/${1}s/$3"; . "$D/actualizar" ;;
+  "plugin install"|"theme install") X="$WEB/wp-content/${1}s/$3"; V=${4#--version=}; . "$D/instalar" ;;
+  "plugin get"|"theme get") cat "$D/version_de_$3" ;;
   "post list") ;;
   "eval-file -") cat >/dev/null; echo 'WIE_JSON []' ;;
   "core version") cat "$D/core_version" ;;
@@ -515,6 +517,14 @@ def _hace(contenido="nueva", estado="Updated", codigo=0, antes=""):
     )
 
 
+# Lo que hace «install --version=$V»; `contenido` es lo que deja en la carpeta.
+def _instala(contenido="pedida", version='"$V"', codigo=0):
+    return (
+        f'echo {contenido} > "$X/a.php"; echo {version} > "$D/version_de_$3"\n'
+        f'echo "Success: Installed 1 of 1 plugins."\nexit {codigo}\n'
+    )
+
+
 # Lo que hace WordPress al instalar la versión $V.
 _CORE = (
     'echo "$V" > "$D/core_version"; echo "$V" > "$WEB/wp-content/nucleo.php"\n'
@@ -541,6 +551,7 @@ class Web:
         self.dato("ruta_plugins", f"{self.plugins}\n")
         self.dato("ruta_temas", f"{self.temas}\n")
         self.hace(_hace())
+        self.dato("instalar", _instala())
         self.pendientes()
         self.dato("core_version", "6.8\n")
         self.dato("core_actualizar", _CORE)
@@ -1844,3 +1855,322 @@ def test_las_ordenes_de_wordpress_tienen_un_limite_largo(web, comando):
                   "wpx wc update"):
         ((script, espera),) = [x for x in lanzados if marca in x[0]]
         assert 'L="timeout -k 5 1800"' in script and espera > 1800, marca
+
+
+# --- Opciones: --only, --minor y --version (E4-T5) ----------------------------
+
+
+def _instalados(web):
+    return [linea for linea in web.llamadas() if linea.split()[1:2] == ["install"]]
+
+
+def _sin_cambios(web):
+    return web.updates() == [] and _instalados(web) == [] and not (web.casa / "wie-backups").exists()
+
+
+# Criterio 1: --version pide exactamente un --only
+
+
+@pytest.mark.parametrize("args", [
+    ["--version", "1.0"],
+    ["--only", "akismet,otro", "--version", "1.0"],
+    ["--only", "akismet", "--only", "otro", "--version", "1.0"],
+    ["--only", " , ", "--version", "1.0"],
+])
+@pytest.mark.parametrize("salida", [[], ["--json"]])
+def test_version_sin_exactamente_un_only_sale_con_1(web, comando, args, salida):
+    r = comando.lanzar("todos", "s", args=[*args, *salida])
+
+    assert r.exit_code == 1, r.output
+    assert comando.abierto == [] and web.llamadas() == [] and _sin_cambios(web)  # ni conecta
+    if salida:
+        datos = json.loads(r.stdout)
+        assert datos["command"] == "update" and "--only" in datos["error"]
+    else:
+        assert "--only" in r.stderr
+
+
+@pytest.mark.parametrize("args, frase", [
+    (["--only", ""], "--only"),  # sin nombres no es «todo»
+    (["--only", ",,"], "--only"),
+    (["--only", "akismet", "--version", "--all"], "--version"),
+    (["--only", "akismet", "--version", "1.0; rm -rf /"], "--version"),
+    (["--only", "akismet", "--version", ""], "--version"),
+    (["--only", "akismet", "--version", "1.0", "--minor"], "--minor"),
+])
+def test_opciones_que_no_cuadran_salen_con_1(web, comando, args, frase):
+    r = comando.lanzar("todos", "s", args=args)
+
+    assert r.exit_code == 1, r.output
+    assert comando.abierto == [] and frase in r.stderr
+
+
+# Criterio 2: --minor
+
+
+def test_minor_deja_fuera_las_versiones_mayores(falso):
+    falso.responde(
+        plugins=_lista(
+            _item("mayor", version="5.3", update_version="6.0"),
+            _item("parche", version="5.3", update_version="5.3.4"),
+            _item("rama", version="5.3.1", update_version="5.4"),
+            _item("ceros", version="5", update_version="5.0.2"),
+            _item("sin-version", version="", update_version="1.0"),
+            _item("rara", version="5.3", update_version="la nueva"),
+        ),
+        temas=_lista(_item("astra", version="4.0", update_version="5.0")),
+    )
+
+    lista = update.pendientes(_sitio(falso), menores=True)
+
+    assert [p.slug for p in lista] == ["parche", "ceros"]
+
+
+def test_minor_dice_lo_que_deja_fuera(monkeypatch, falso):
+    falso.responde(plugins=_lista(_item("mayor", version="5.3", update_version="6.0")))
+
+    r = _wie(monkeypatch, falso, "--minor")
+
+    assert r.exit_code == 0, r.output
+    assert "mayor 5.3 → 6.0" in r.stderr and "--minor" in r.stderr
+    assert "Todo al día" not in r.stdout and "¿Cuáles?" not in r.stdout
+
+
+@pytest.mark.parametrize("ofrece, elegida", [
+    (["7.2", "6.8.3", "6.9"], ["6.8.3"]),  # la mayor de su rama, no la mayor de todas
+    (["7.2"], []),
+    (["la de mañana"], []),
+])
+def test_minor_con_wordpress_se_queda_en_su_rama(falso, ofrece, elegida):
+    falso.responde(nucleo=(json.dumps([{"version": v} for v in ofrece]), "", 0))
+
+    lista = update.pendientes(_sitio(falso), menores=True)
+
+    assert [p.nueva for p in lista] == elegida
+    assert all(p.tipo == "core" and not p.salta for p in lista)
+
+
+def test_minor_solo_actualiza_lo_menor(web, comando):
+    web.dato("plugins", json.dumps([
+        _item("akismet", version="5.3", update_version="6.0", requires_php=""),
+        _item("otro", version="5.3", update_version="5.3.4", requires_php=""),
+    ]))
+    web.dato("temas", "")
+
+    r = comando.lanzar("todos", "s", args=["--minor"])
+
+    assert r.exit_code == 0, r.output
+    assert _actualizados(web) == ["otro"] and web.leer() == "vieja"
+
+
+# Criterio 3: --only con algo que no está instalado
+
+
+@pytest.mark.parametrize("nombres", ["fantasma", "akismet,fantasma", "core,fantasma", "Akismet"])
+@pytest.mark.parametrize("salida", [[], ["--json"]])
+def test_only_con_algo_sin_instalar_lo_dice_y_no_cambia_nada(monkeypatch, falso, nombres, salida):
+    falso.responde(
+        plugins=_lista(_item("akismet")),
+        nucleo=(json.dumps([{"version": "7.2"}]), "", 0),
+    )
+
+    r = _wie(monkeypatch, falso, "--only", nombres, *salida)
+
+    assert r.exit_code == 1, r.output
+    mensaje = json.loads(r.stdout)["error"] if salida else r.stderr
+    assert "no está instalado" in mensaje
+    assert ("fantasma" in mensaje) or nombres == "Akismet"
+    assert "¿Cuáles?" not in r.stdout
+    for orden in [*falso.llamadas(), *falso.scripts]:
+        assert " update akismet" not in orden and "db export" not in orden
+
+
+def test_only_actualiza_solo_los_nombrados(web, comando):
+    web.pendientes(nucleo=("7.2",))
+
+    r = comando.lanzar("todos", "s", args=["--only", "otro, astra"])
+
+    assert r.exit_code == 0, r.output
+    assert _actualizados(web) == ["otro", "astra"]
+    assert web.leer() == "vieja" and _version(web) == "6.8"
+    assert "akismet" not in r.stdout
+
+
+def test_only_core_actualiza_solo_wordpress(web, comando):
+    web.pendientes(nucleo=("7.2",))
+
+    r = comando.lanzar("todos", "s", args=["--only", "core"])
+
+    assert r.exit_code == 0, r.output
+    assert _version(web) == "7.2"
+    assert not any(linea.startswith(("plugin update", "theme update")) for linea in web.llamadas())
+
+
+def test_only_sin_nada_pendiente_lo_dice(monkeypatch, falso):
+    falso.responde(
+        plugins=_lista(_item("akismet", update="none"), _item("otro")),
+        nucleo=(json.dumps([{"version": "7.2"}]), "", 0),
+    )
+
+    r = _wie(monkeypatch, falso, "--only", "akismet")
+
+    assert r.exit_code == 0, r.output
+    assert "akismet" in r.stderr and "Nada que actualizar" in r.stdout
+    assert "Todo al día" not in r.stdout and "¿Cuáles?" not in r.stdout
+
+
+def test_json_con_only_lista_solo_eso(monkeypatch, falso):
+    falso.responde(plugins=_lista(_item("akismet"), _item("otro")))
+
+    r = _wie(monkeypatch, falso, "--only", "otro", "--json")
+
+    assert r.exit_code == 0, r.output
+    assert [p["slug"] for p in json.loads(r.stdout)["pendientes"]] == ["otro"]
+
+
+# --version
+
+
+@pytest.mark.parametrize("tipo, slug, pedida", [
+    ("plugin", "akismet", "0.9"),  # bajar
+    ("plugin", "otro", "2.0"),
+    ("theme", "astra", "0.9"),
+])
+def test_version_instala_esa_version_sin_preguntar_cuales(web, comando, tipo, slug, pedida):
+    web.pendientes(plugins=("akismet", "otro"))
+
+    r = comando.lanzar("s", args=["--only", slug, "--version", pedida])
+
+    assert r.exit_code == 0, r.output
+    assert _instalados(web) == [f"{tipo} install {slug} --version={pedida} --force"]
+    assert web.updates() == [] and "¿Cuáles?" not in r.stdout
+    carpeta = web.plugins if tipo == "plugin" else web.temas
+    assert web.leer(slug, carpeta) == "pedida"
+    assert f"1.0 → {pedida}" in r.stdout and "wordpress.org" in r.stdout
+    assert ("anterior" in r.stdout) == (pedida == "0.9")
+
+
+def test_version_sirve_aunque_no_haya_nada_pendiente(web, comando):
+    web.dato("plugins", json.dumps([_item("akismet", update="none", update_version="")]))
+
+    r = comando.lanzar("s", args=["--only", "akismet", "--version", "0.9"])
+
+    assert r.exit_code == 0, r.output
+    assert _instalados(web) == ["plugin install akismet --version=0.9 --force"]
+
+
+@pytest.mark.parametrize("instalar", [
+    _instala(version="1.0"),  # dice que bien y no cambia
+    _instala(codigo=1),
+    "exit 1\n",
+    'echo "Success: ok"\n',  # no se puede saber qué ha quedado
+    _instala("rompe"),
+])
+def test_version_que_no_queda_bien_se_repone(web, comando, instalar):
+    web.dato("instalar", instalar)
+
+    r = comando.lanzar("s", args=["--only", "akismet", "--version", "0.9"])
+
+    assert r.exit_code == 2, r.output
+    assert web.leer() == "vieja"
+    assert "Repuesta la 1.0" in r.stdout
+
+
+def test_version_con_un_no_no_cambia_nada(web, comando):
+    r = comando.lanzar("n", args=["--only", "akismet", "--version", "0.9"])
+
+    assert r.exit_code == 2, r.output
+    assert _sin_cambios(web)
+
+
+@pytest.mark.parametrize("nombre", ["akismet", "core"])
+def test_version_que_ya_esta_no_toca_nada(web, comando, nombre):
+    r = comando.lanzar(args=["--only", nombre, "--version", "6.8" if nombre == "core" else "1.0"])
+
+    assert r.exit_code == 0, r.output
+    assert "ya está en" in r.stdout and _sin_cambios(web)
+
+
+def test_version_de_algo_sin_instalar(monkeypatch, falso):
+    r = _wie(monkeypatch, falso, "--only", "fantasma", "--version", "1.0")
+
+    assert r.exit_code == 1, r.output
+    assert "no está instalado" in r.stderr
+
+
+def test_version_de_un_nombre_que_es_plugin_y_tema(monkeypatch, falso):
+    falso.responde(plugins=_lista(_item("astra")), temas=_lista(_item("astra")))
+
+    r = _wie(monkeypatch, falso, "--only", "astra", "--version", "2.0")
+
+    assert r.exit_code == 1, r.output
+    assert "plugin" in r.stderr and "tema" in r.stderr
+
+
+@pytest.mark.parametrize("estado", ["must-use", "dropin"])
+def test_version_de_un_must_use_o_un_drop_in_se_salta(monkeypatch, falso, estado):
+    falso.responde(plugins=_lista(_item("cargador", status=estado, update="none")))
+
+    r = _wie(monkeypatch, falso, "--only", "cargador", "--version", "2.0")
+
+    assert r.exit_code == 2, r.output
+    assert "se salta" in r.stdout and "¿Actualizar?" not in r.stdout
+
+
+def test_version_respeta_el_control_de_versiones_de_su_carpeta(monkeypatch, falso):
+    (falso.plugins / "akismet" / ".git").mkdir(parents=True)
+    falso.responde(plugins=_lista(_item("akismet")))
+
+    r = _wie(monkeypatch, falso, "--only", "akismet", "--version", "2.0")
+
+    assert r.exit_code == 2, r.output
+    assert "su carpeta tiene .git" in r.stdout
+
+
+def test_json_con_version_no_instala(monkeypatch, falso):
+    falso.responde(plugins=_lista(_item("akismet", update="none", update_version="")))
+
+    r = _wie(monkeypatch, falso, "--only", "akismet", "--version", "2.0", "--json")
+
+    assert r.exit_code == 0, r.output
+    (p,) = json.loads(r.stdout)["pendientes"]
+    assert (p["slug"], p["ahora"], p["nueva"]) == ("akismet", "1.0", "2.0")
+    assert not any("install" in linea for linea in falso.llamadas())
+
+
+def test_version_de_un_plugin_de_un_solo_fichero_no_se_toca(web, comando):
+    # «hello» en wordpress.org es otro plugin: se instalaría uno distinto al lado.
+    (web.plugins / "hello.php").write_text("<?php\n")
+    web.pendientes(plugins=("hello",), temas=())
+
+    r = comando.lanzar("s", args=["--only", "hello", "--version", "1.6"])
+
+    assert r.exit_code == 2, r.output
+    assert _instalados(web) == [] and "un solo fichero" in r.stdout
+
+
+def test_version_baja_wordpress(web, comando):
+    r = comando.lanzar("s", args=["--only", "core", "--version", "6.7.2"])
+
+    assert r.exit_code == 0, r.output
+    assert _core(web)[0] == "core update --version=6.7.2 --force --skip-plugins --skip-themes"
+    assert _version(web) == "6.7.2" and "anterior" in r.stdout
+
+
+def test_si_bajar_wordpress_rompe_la_web_vuelve_a_la_que_habia(web, comando):
+    web.dato("core_actualizar", _CORE + '[ "$V" != 6.7 ] || echo rompe > "$WEB/wp-content/nucleo.php"\n')
+
+    r = comando.lanzar("s", args=["--only", "core", "--version", "6.7"])
+
+    assert r.exit_code == 2, r.output
+    assert _version(web) == "6.8" and "Repuesta la 6.8" in r.stdout
+
+
+@pytest.mark.parametrize("pedida, ajusta", [("0.9", False), ("2.0", True)])
+def test_al_bajar_no_se_actualiza_la_base_del_plugin(web, comando, pedida, ajusta):
+    _con_plugins(web, "elementor")
+
+    r = comando.lanzar("s", args=["--only", "elementor", "--version", pedida])
+
+    assert r.exit_code == 0, r.output
+    assert any(l.startswith("elementor update db") for l in web.llamadas()) == ajusta

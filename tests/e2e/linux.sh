@@ -66,11 +66,11 @@ base_de_datos() {
 # 100 caracteres, y el núcleo queda con ficheros que `wie check` da por alterados.
 curl -fsSL -o "$RUNNER_TEMP/wordpress.tar.gz" https://wordpress.org/latest.tar.gz
 
-crear_sitio() { # carpeta_web  base_de_datos  url  prefijo
-  local raiz=$1 bd=$2 url=$3 prefijo=$4
+crear_sitio() { # carpeta_web  base_de_datos  url  prefijo  [paquete de WordPress]
+  local raiz=$1 bd=$2 url=$3 prefijo=$4 paquete=${5:-$RUNNER_TEMP/wordpress.tar.gz}
   base_de_datos "$bd"
   mkdir -p "$raiz"
-  tar -xzf "$RUNNER_TEMP/wordpress.tar.gz" -C "$raiz" --strip-components=1
+  tar -xzf "$paquete" -C "$raiz" --strip-components=1
   wp config create --path="$raiz" --dbname="$bd" --dbuser="$bd" --dbpass=solo-ci \
     --dbprefix="$prefijo" --quiet
   wp config set DISABLE_WP_CRON true --raw --path="$raiz" --quiet
@@ -645,5 +645,163 @@ corre 0 estado.json wie cache status "$DESTINO" prueba.test -i "$CLAVE" --json
 cumple estado.json 'd["objetos"]["tipo"] == "ninguna" and d["objetos"]["activa"] is False'
 corre 0 estado.json wie cache status "$DESTINO" destino.test -i "$CLAVE" --json
 cumple estado.json 'd["objetos"] == {"tipo": "redis", "activa": True, "prefijo": True}'
+
+# ---------------------------------------------------------------------------
+# Guía 04 (update). Al final: instala plugins y un sitio más, que cambiarían lo
+# que revisan las pruebas de arriba. Contra WordPress y wordpress.org de verdad.
+# ---------------------------------------------------------------------------
+
+version_de() { wpp plugin get "$1" --field=version; }
+# dato <json> <expresión de Python sobre d>: su valor.
+dato() { python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$@"; }
+wup() { wie update "$DESTINO" prueba.test -i "$CLAVE" "$@"; }
+PENDIENTE='[(p["tipo"], p["slug"], p["ahora"], p["salta"]) for p in d["pendientes"]]'
+
+paso "update: un plugin de verdad desde una versión anterior"
+wpp plugin install contact-form-7 --version=6.0 --activate --quiet
+[ "$(version_de contact-form-7)" = 6.0 ]
+huella_cf7() { sudo find "$WEB/wp-content/plugins/contact-form-7" -type f -exec sha256sum {} + | sort; }
+huella_cf7 >cf7.antes
+corre 0 update.json wup --only contact-form-7 --json
+cumple update.json 'd["command"] == "update" and d["sitio"] == "prueba.test"'
+cumple update.json "$PENDIENTE == [('plugin', 'contact-form-7', '6.0', '')]"
+NUEVA=$(dato update.json 'd["pendientes"][0]["nueva"]')
+# De 6.0 a la última hay más que un parche: --minor lo deja fuera.
+corre 0 update.json wup --only contact-form-7 --minor --json
+cumple update.json 'd["pendientes"] == []'
+# Nada de esto cambia: algo sin instalar, --version sin --only y un «no».
+corre 1 update.log wup --only contact-form-7,wie-no-instalado 2>update.err \
+  || { cat update.err >&2; false; }
+grep -q "no está instalado: wie-no-instalado" update.err
+corre 1 update.log wup --version 6.0.1
+printf 'todos\nn\n' | corre 2 update.log wup --only contact-form-7
+grep -q "no se ha cambiado nada" update.log
+[ "$(version_de contact-form-7)" = 6.0 ]
+huella_cf7 | diff cf7.antes -
+
+printf 'todos\ns\n' | corre 0 update.log wup --only contact-form-7
+grep -qF "✓ contact-form-7 $NUEVA" update.log
+grep -q "Hechos 1, repuestos 0" update.log
+[ "$(version_de contact-form-7)" = "$NUEVA" ]
+wpp plugin is-active contact-form-7
+web200 prueba.test
+
+paso "update: wie undo devuelve la versión de antes"
+# La copia más nueva es la 1, la de la actualización.
+printf '1\ns\n' | corre 0 undo.log wie undo "$DESTINO" prueba.test -i "$CLAVE"
+[ "$(version_de contact-form-7)" = 6.0 ]
+huella_cf7 | diff cf7.antes -
+wpp plugin is-active contact-form-7
+web200 prueba.test
+
+paso "update --version: una versión exacta, para subir y para bajar"
+for version in 6.0.1 6.0; do
+  echo s | corre 0 update.log wup --only contact-form-7 --version "$version"
+  grep -qF "✓ contact-form-7 $version" update.log
+  [ "$(version_de contact-form-7)" = "$version" ]
+  wpp plugin is-active contact-form-7
+  web200 prueba.test
+done
+
+paso "update: una versión nueva que rompe la web se repone"
+ROTO="$WEB/wp-content/plugins/wie-roto"
+sudo -u www-data mkdir "$ROTO"
+printf '<?php\n/*\nPlugin Name: wie-roto\nVersion: 1.0\n*/\n' \
+  | sudo -u www-data tee "$ROTO/wie-roto.php" >/dev/null
+wpp plugin activate wie-roto --quiet
+# La 2.0, en un zip de esta máquina: se carga y da un fatal.
+sudo -u www-data python3 -I - /var/www/prueba.test/wie-roto.zip <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr(
+        "wie-roto/wie-roto.php",
+        "<?php\n/*\nPlugin Name: wie-roto\nVersion: 2.0\n*/\n"
+        "ini_set('display_errors', '0');\nwie_roto_no_existe();\n",
+    )
+PY
+# WordPress la ofrece como cualquier actualización. Un mu-plugin se carga también
+# con --skip-plugins, así que `wie` la ve al listar.
+sudo -u www-data mkdir -p "$WEB/wp-content/mu-plugins"
+sudo -u www-data tee "$WEB/wp-content/mu-plugins/wie-ci-oferta.php" >/dev/null <<'PHP'
+<?php
+add_filter('site_transient_update_plugins', function ($t) {
+    $f = 'wie-roto/wie-roto.php';
+    $codigo = @file_get_contents(WP_PLUGIN_DIR . '/' . $f);
+    if (false === $codigo || false === strpos($codigo, 'Version: 1.0')) {
+        return $t;
+    }
+    if (!is_object($t)) {
+        $t = (object) array('response' => array());
+    }
+    $t->response[$f] = (object) array('id' => $f, 'slug' => 'wie-roto', 'plugin' => $f,
+        'new_version' => '2.0', 'package' => '/var/www/prueba.test/wie-roto.zip', 'url' => '');
+    return $t;
+});
+PHP
+huella_roto() { sudo find "$ROTO" -type f -exec sha256sum {} + | sort; }
+huella_roto >roto.antes
+corre 0 update.json wup --only wie-roto --json
+cumple update.json "$PENDIENTE == [('plugin', 'wie-roto', '1.0', '')]"
+cumple update.json 'd["pendientes"][0]["nueva"] == "2.0"'
+printf 'todos\ns\n' | corre 2 update.log wup --only wie-roto
+grep -q "✗ wie-roto 2.0" update.log
+grep -q "responde 500" update.log
+grep -q "Repuesta la 1.0" update.log
+grep -q "Hechos 0, repuestos 1" update.log
+[ "$(version_de wie-roto)" = 1.0 ]
+huella_roto | diff roto.antes -
+[ "$(sudo stat -c %U "$ROTO/wie-roto.php")" = www-data ]
+wpp plugin is-active wie-roto
+nunca test -e "$WEB/.maintenance"
+web200 prueba.test
+wpp plugin deactivate wie-roto --quiet
+sudo rm -rf "$ROTO" "$WEB/wp-content/mu-plugins/wie-ci-oferta.php" /var/www/prueba.test/wie-roto.zip
+
+paso "update: WordPress desde una versión anterior, primero --minor y luego a la última"
+VIEJO=6.8
+curl -fsSL -o "$RUNNER_TEMP/wordpress-viejo.tar.gz" "https://wordpress.org/wordpress-$VIEJO.tar.gz"
+crear_sitio "$RUNNER_TEMP/nucleo" nucleo "http://nucleo.test" wp_ "$RUNNER_TEMP/wordpress-viejo.tar.gz"
+sudo mkdir -p /var/www/nucleo.test/conf/nginx
+sudo cp -a "$RUNNER_TEMP/nucleo" /var/www/nucleo.test/htdocs
+sudo mv /var/www/nucleo.test/htdocs/wp-config.php /var/www/nucleo.test/wp-config.php
+sudo chown -R www-data:www-data /var/www/nucleo.test
+# La copia de trabajo también sería WordPress para quien busca el sitio.
+rm -rf "$RUNNER_TEMP/nucleo"
+wpn() { sudo -u www-data wp --path=/var/www/nucleo.test/htdocs "$@"; }
+wun() { wie update "$DESTINO" nucleo.test -i "$CLAVE" --only core "$@"; }
+# La base de datos está al día con los ficheros: `core update-db` corrió.
+base_al_dia() {
+  [ "$(wpn option get db_version)" = \
+    "$(wpn eval 'require ABSPATH . WPINC . "/version.php"; echo $wp_db_version;')" ]
+}
+[ "$(wpn core version)" = "$VIEJO" ]
+web200 nucleo.test
+
+corre 0 update.json wun --minor --json
+cumple update.json "$PENDIENTE == [('core', 'core', '$VIEJO', '')]"
+cumple update.json "d['pendientes'][0]['nueva'].startswith('$VIEJO.')"
+MENOR=$(dato update.json 'd["pendientes"][0]["nueva"]')
+printf 'todos\ns\n' | corre 0 update.log wun --minor
+grep -qF "✓ WordPress $MENOR" update.log
+[ "$(wpn core version)" = "$MENOR" ]
+wpn core verify-checksums
+base_al_dia
+web200 nucleo.test
+
+corre 0 update.json wun --json
+cumple update.json "$PENDIENTE == [('core', 'core', '$MENOR', '')]"
+ULTIMA=$(dato update.json 'd["pendientes"][0]["nueva"]')
+nunca test "${ULTIMA#"$VIEJO".}" != "$ULTIMA"
+printf 'todos\ns\n' | corre 0 update.log wun
+grep -qF "✓ WordPress $ULTIMA" update.log
+grep -q "Hechos 1, repuestos 0" update.log
+[ "$(wpn core version)" = "$ULTIMA" ]
+wpn core verify-checksums
+base_al_dia
+nunca test -e /var/www/nucleo.test/htdocs/.maintenance
+[ "$(sudo stat -c %U /var/www/nucleo.test/htdocs/wp-includes/version.php)" = www-data ]
+web200 nucleo.test
 
 paso "Todo correcto"

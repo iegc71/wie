@@ -158,6 +158,11 @@ COMMANDS: list[tuple[str, str, str]] = [
         "wie check usuario@IP ejemplo.com",
     ),
     (
+        "update",
+        "Actualiza plugins, temas y WordPress, y repone lo que rompa la web",
+        "wie update usuario@IP ejemplo.com",
+    ),
+    (
         "cache",
         "Cachés de un solo sitio: ver qué capas tiene (status)",
         "wie cache status usuario@IP ejemplo.com",

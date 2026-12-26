@@ -23,10 +23,11 @@ Comandos que ya funcionan:
 | `wie import <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 | `wie cache <orden> <servidor>` | Ve y vacía las cachés de un solo sitio, y activa o quita su caché de objetos en Redis. |
 | `wie check <servidor> <sitio>` | Revisa un sitio y su servidor y dice qué está mal, sin cambiar nada. Con `--all`, todos los sitios del servidor. |
+| `wie update <servidor> <sitio>` | Actualiza plugins, temas y WordPress uno a uno y, si la web empeora, vuelve a la versión anterior. |
 
-Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): actualizar un
-sitio, limpiar la base de datos, SSL, PHP, rescate, ficheros, copia en Local,
-salvas externas e informe.
+Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): limpiar la base
+de datos, SSL, PHP, rescate, ficheros, copia en Local, salvas externas e
+informe.
 
 Los comandos se llaman en inglés. Los nombres anteriores (`exportar`,
 `importar`, `como-migrar`, `salva` y sus órdenes, y las opciones `--dominio`,
@@ -176,6 +177,7 @@ uv tool uninstall wie            # desinstalar
 | `wie backup` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
 | `wie cache` | Acceso SSH y WP-CLI. Para las páginas de nginx, root o `sudo` sin contraseña; para `redis-enable`, Redis. |
 | `wie check` | Acceso SSH y WP-CLI. Con root o `sudo` sin contraseña revisa además lo que solo root puede ver. |
+| `wie update` | Acceso SSH, WP-CLI 2.12 o 3.x y `curl`. |
 
 ### Para desarrollar
 
@@ -420,8 +422,8 @@ mirar sale como `info`, y sin root parte de la revisión no se hace. Si
 WordPress no carga, se avisa con riesgo alto y se salta lo que depende de él.
 
 Los hallazgos proponen a veces comandos que **todavía no existen**: `wie
-rescue`, `wie update`, `wie php`, `wie ssl`, `wie db`, `wie files` y `wie cron`.
-De momento eso se arregla a mano.
+rescue`, `wie php`, `wie ssl`, `wie db`, `wie files` y `wie cron`. De momento eso
+se arregla a mano.
 
 **Con `--all`** busca los WordPress en el home, `/var/www` y `/home`, mira el
 servidor una sola vez (desde el primer sitio que se deja abrir) y da una línea
@@ -445,6 +447,46 @@ wordpress.org, y el dominio a las consultas de DNS (`1.1.1.1`) y al registro
 (RDAP). También se consultan las fechas de PHP en endoflife.date. Las
 respuestas de WPVulnerability se guardan 24 horas en `~/.wie/cache/vuln/`.
 
+## `wie update`
+
+Actualiza plugins, temas y WordPress **uno a uno**, y mira la web después de cada
+uno. Si uno la rompe, repone su versión anterior y sigue con el siguiente.
+
+```bash
+wie update usuario@IP ejemplo.com              # lista, preguntas y actualizar
+wie update ejemplo.com --json                  # solo lista lo pendiente
+wie update ejemplo.com --only elementor,core   # solo esos; `core` es WordPress
+wie update ejemplo.com --minor                 # de 5.3 a 5.3.4, no a 5.4 ni a 6.0
+wie update ejemplo.com --only contact-form-7 --version 6.0   # una versión exacta
+```
+
+Enseña una tabla numerada, pregunta cuáles (números, `todos` o nada), resume lo
+que va a hacer y pide un `[s/n]`. Antes de tocar nada guarda la base de datos, y
+la carpeta de cada plugin o tema justo antes de actualizarlo.
+
+- **Se saltan**, diciendo por qué: los que exigen un PHP mayor que el del sitio,
+  los que tienen `.git`, `.svn` o `.hg` en su carpeta y los que WordPress no
+  puede descargar. Los de pago sin licencia fallan y quedan como estaban.
+- **Si la web empeora** (o WP-CLI falla, o se desactiva un plugin), repone la
+  carpeta. En WordPress reinstala los ficheros de la versión anterior. Si aun así
+  sigue mal, para y ofrece restaurar la copia entera.
+- **La base de datos** no se restaura sola: reponer un plugin no deshace lo que
+  cambiara en ella. Restaurarla pierde los pedidos y comentarios posteriores, así
+  que es otra pregunta, con `n` por defecto.
+- **Elementor y WooCommerce:** si se actualizan, pone al día su base de datos.
+- **`--only`** usa el nombre de la carpeta de cada uno. Si alguno no está
+  instalado, lo dice, sale con `1` y no cambia nada.
+- **`--minor`** deja solo lo que no cambia las dos primeras cifras.
+- **`--version`** necesita exactamente un `--only` y también sirve para bajar. Un
+  plugin o tema se descarga de wordpress.org: no vale para los de pago ni los
+  propios. No se usa con plugins de un solo fichero.
+- **Volver atrás:** `wie undo ejemplo.com` repone carpetas y tablas. No cambia la
+  versión de WordPress: `wie` enseña la orden para hacerlo en el servidor.
+
+Los multisitios se pueden listar con `--json`, pero no actualizar. Sale con `0`
+si todo quedó bien o no había nada que hacer, con `2` si se canceló o algo quedó
+sin actualizar, repuesto o mal, y con `1` si hay un error. Lo que la tabla ya marcaba como «se salta» no cuenta para el código.
+
 ## Colores y códigos de salida
 
 Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
@@ -466,8 +508,8 @@ Códigos de salida: `0` bien, `1` error, `2` hallazgos que atender o nada que ha
 ## Principios
 
 - **Solo lectura** por defecto. Escriben `wie import` (en el VPS de destino),
-  `wie backup`, `wie cache` y `wie undo` (en tu VPS), siempre tras tu
-  confirmación. Nunca se escribe en el sitio origen.
+  `wie backup`, `wie cache`, `wie update` y `wie undo` (en tu VPS), siempre tras
+  tu confirmación. Nunca se escribe en el sitio origen.
 - Nada se borra sin respaldo: `wie import` y `wie backup restore` guardan
   antes el estado actual. «Limpiar» consiste en no copiar algo al sitio
   reconstruido.
@@ -488,7 +530,8 @@ pytest            # tests con fixtures; SSH/scp/tar se simulan, nunca red real
 Estructura: el código vive en [wie/cli.py](wie/cli.py) y
 [wie/importar.py](wie/importar.py) y [wie/salva.py](wie/salva.py), con el
 programa que corre en el VPS en [wie/servidor/](wie/servidor/). `wie check`
-está en [wie/check.py](wie/check.py), con un inspector independiente y sus
+está en [wie/check.py](wie/check.py) y `wie update` en
+[wie/update.py](wie/update.py). `check` tiene un inspector independiente y sus
 tests por cada cosa que mira en [wie/inspectors/](wie/inspectors/). Los
 paquetes `wie/site`, `wie/report`, `wie/rebuild`, `wie/compare` y
 `wie/knowledge` son la estructura prevista por el briefing (§6) y están

@@ -767,7 +767,7 @@
       "tests/e2e/linux.sh",
       "README.md"
     ],
-    "status": "pending"
+    "status": "done"
   },
   {
     "id": "E5-T1",
