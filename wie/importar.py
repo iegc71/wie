@@ -480,7 +480,7 @@ command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && printf 'WIE
 [ -w "$CFG" ] && printf 'WIE\tconfig_writable\tyes\n'
 [ -f "$R/wp-content/object-cache.php" ] && printf 'WIE\tvps_object_cache\tyes\n'
 if [ -n "$wpbin" ]; then
-  wpi() { "$wpbin" --path="$R" $ALLOWROOT --skip-plugins --skip-themes "$@" 2>/dev/null; }
+  wpi() { $WIE_LIMITE "$wpbin" --path="$R" $ALLOWROOT --skip-plugins --skip-themes "$@" 2>/dev/null; }
   printf 'WIE\twp_version\t%s\n' "$(wpi core version)"
   printf 'WIE\thome\t%s\n' "$(wpi option get home)"
   printf 'WIE\tposts\t%s\n' "$(wpi post list --post_type=post,page --post_status=any --format=count)"
@@ -1716,14 +1716,14 @@ def importar_command(
         _close_control_master(control_path, servidor)
 
 
-def _exigir_sin_root(remoto: _Remoto) -> None:
+def _exigir_sin_root(remoto: _Remoto, **limite) -> None:
     """Comprueba que WordPress no se va a ejecutar como root: carga PHP que la web escribe.
 
     En modo «runuser» deja además en `remoto` la carpeta personal del dueño.
     """
     datos = _parse_claves(
         remoto.ok(f"O={shlex.quote(remoto.owner)}\n" + _DUENO_SCRIPT,
-                  "mirar quién es el dueño del sitio", como_dueno=False, sitio=False)
+                  "mirar quién es el dueño del sitio", como_dueno=False, sitio=False, **limite)
     )
     owner, ruta, uid = remoto.owner, finding.limpio(remoto.root), datos.get("uid", "")
     if owner == "root" or (uid.isdigit() and int(uid) == 0):
@@ -1749,15 +1749,27 @@ def _exigir_sin_root(remoto: _Remoto) -> None:
         raise _ImportarError(f"no sé cuál es la carpeta personal de «{owner}»: no toco nada.")
 
 
-def _leer_sitio(remoto: _Remoto, *, sin_root: bool = False) -> tuple[dict, dict]:
+def _leer_sitio(
+    remoto: _Remoto, *, sin_root: bool = False, timeout: int | None = None
+) -> tuple[dict, dict]:
     """Permisos y estado del WordPress de `remoto.root`; deja `remoto` listo para actuar.
 
     Con `sin_root` no ejecuta WordPress como root: entrando así usa `runuser`, y
     si el dueño del sitio tiene uid 0 lanza `_ImportarError`.
+
+    Con `timeout`, cada orden al VPS tiene ese límite en segundos, y WP-CLI uno algo
+    menor en el servidor, para que un sitio colgado no deje procesos allí.
     """
+    limite, en_el_servidor = {}, ""
+    if timeout is not None:
+        limite = {"timeout": timeout}
+        en_el_servidor = (  # sin esto, `$WIE_LIMITE` queda vacía en el script
+            "command -v timeout >/dev/null 2>&1 && "
+            f'WIE_LIMITE="timeout -k 5 {max(timeout - 15, 1)}"\n'
+        )
     permisos = _parse_claves(
         remoto.ok(f"R={shlex.quote(remoto.root)}\n" + _PERMISOS_SCRIPT, "comprobar los permisos",
-                  como_dueno=False, sitio=False)
+                  como_dueno=False, sitio=False, **limite)
     )
     remoto.me = permisos.get("me", "")
     remoto.owner = permisos.get("owner", "")
@@ -1774,9 +1786,11 @@ def _leer_sitio(remoto: _Remoto, *, sin_root: bool = False) -> tuple[dict, dict]
             "Entra con el dueño del sitio o con un usuario con sudo sin contraseña."
         )
     if sin_root:
-        _exigir_sin_root(remoto)
+        _exigir_sin_root(remoto, **limite)
 
-    info = _parse_claves(remoto.ok(_INFO_SCRIPT, "leer el estado del WordPress"))
+    info = _parse_claves(
+        remoto.ok(en_el_servidor + _INFO_SCRIPT, "leer el estado del WordPress", **limite)
+    )
     if not info.get("wpbin"):
         raise _ImportarError(
             "no hay WP-CLI en el VPS. Instálalo (https://wp-cli.org) o usa WordOps, que lo trae."

@@ -1,6 +1,7 @@
 """`wie check`: nada se conecta a un servidor."""
 
 import json
+import shutil
 import subprocess
 import sys
 from datetime import date
@@ -10,11 +11,13 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from falsos import sitio_falso  # antes que wie.check
-from test_session import _reglas as _reglas_de_abrir, _simular_ssh
+from falsos import RemotoFalso, sitio_falso  # antes que wie.check
+from test_session import _INFO, _reglas as _reglas_de_abrir, _simular_ssh
 import wie.check as check
+import wie.importar as im
 import wie.inspectors as inspectors
 import wie.session as session
+import wie.sites as sites
 from wie.cli import app
 from wie.finding import Hallazgo
 from wie.inspectors import web
@@ -578,3 +581,453 @@ def test_se_puede_importar_el_primero(modulo):
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=False,
     )
     assert r.returncode == 0, r.stderr
+
+
+# `--all`: todos los sitios del servidor
+
+
+def _candidato(carpeta, resto="htdocs"):
+    return f"CANDIDATE\t/var/www/{carpeta}/{resto}\t/var/www/{carpeta}/wp-config.php\t6.8\n"
+
+
+_TRES = ("dos.com", "tres.com", "uno.com")  # el orden en que se descubren: por ruta
+
+
+def _todos(monkeypatch, lista, *args, reglas=(), carpetas=_TRES, candidatos=None, orden=None, **abrir):
+    """`check --all` con un remoto nuevo por cada `_Remoto`, como en la realidad."""
+    monkeypatch.setattr(inspectors, "INSPECTORES", lista)
+    candidatos = candidatos or "".join(map(_candidato, carpetas))
+    base, cerradas = _simular_ssh(
+        monkeypatch, [*reglas, *_reglas_de_abrir(candidatos=candidatos, **abrir)]
+    )
+    remotos = []
+
+    def nuevo(servidor, opciones):
+        remotos.append(RemotoFalso(base.reglas))
+        return remotos[-1]
+
+    monkeypatch.setattr(session, "_Remoto", nuevo)
+    r = runner.invoke(app, orden or ["check", "u@vps", "--all", *args])
+    return r, remotos, cerradas
+
+
+def _por_sitio(nombre, hallazgos=None, vistos=None, lanza=None):
+    """Un inspector que contesta según el sitio abierto."""
+
+    def recoger(s):
+        if vistos is not None:
+            vistos.append((nombre, s.dominio))
+        if lanza and s.dominio in lanza:
+            raise lanza[s.dominio]
+        return {"sitio": s.dominio, "raiz": s.remoto.root}
+
+    return SimpleNamespace(
+        NOMBRE=nombre, recoger=recoger,
+        interpretar=lambda datos, hoy: list((hallazgos or {}).get(datos["sitio"], [])),
+    )
+
+
+def _sin_permisos(sitio):
+    """El sitio no se puede abrir."""
+    return (f"R=/var/www/{sitio}/htdocs\n\nowner=", 1, "")
+
+
+def _lineas_de(salida):
+    return {
+        l.split()[0]: l for l in salida.splitlines() if l.split() and l.split()[0].endswith(".com")
+    }
+
+
+@pytest.mark.parametrize(
+    "lanza, reglas, motivo",
+    [
+        (None, [_sin_permisos("tres.com")], "permisos"),
+        ({"tres.com": KeyError("clave-secreta")}, [], "KeyError"),
+        ({"tres.com": WieError("el VPS tardó demasiado")}, [], "tardó demasiado"),
+    ],
+    ids=["no-se-abre", "error-interno", "inspector"],
+)
+def test_all_con_un_sitio_que_falla_muestra_los_tres_y_sale_con_2(
+    monkeypatch, lanza, reglas, motivo
+):
+    r, _, cerradas = _todos(monkeypatch, [_por_sitio("uno", lanza=lanza)], reglas=reglas)
+    assert r.exit_code == 2, r.output
+    lineas = _lineas_de(r.stdout)
+    assert set(lineas) == set(_TRES)
+    assert "no se pudo revisar" in lineas["tres.com"] and motivo in lineas["tres.com"]
+    assert "sin hallazgos" not in lineas["tres.com"]
+    assert "sin hallazgos" in lineas["uno.com"] and "sin hallazgos" in lineas["dos.com"]
+    assert "clave-secreta" not in r.output
+    assert cerradas == ["u@vps"]
+
+
+def test_all_json_da_command_y_sitios(monkeypatch):
+    hallazgos = {"uno.com": [_hallazgo("bajo", "de uno")]}
+    r, _, cerradas = _todos(
+        monkeypatch, [_por_sitio("uno", hallazgos)], "--json", reglas=[_sin_permisos("dos.com")]
+    )
+    assert r.exit_code == 2, r.output
+    salida = json.loads(r.stdout)
+    assert list(salida) == ["command", "servidor", "sitios"] and salida["command"] == "check"
+    assert salida["servidor"] == {"datos": {}, "hallazgos": []}  # no está en la lista
+    dos, tres, uno = salida["sitios"]
+    for sitio in (dos, tres, uno):
+        assert list(sitio) == ["sitio", "ruta", "error", "fecha", "datos", "hallazgos"]
+        assert date.fromisoformat(sitio["fecha"])
+    assert [s["sitio"] for s in (dos, tres, uno)] == list(_TRES)
+    assert "permisos" in dos["error"] and dos["datos"] == {} and dos["hallazgos"] == []
+    assert tres["error"] is None and tres["hallazgos"] == []
+    assert uno["datos"]["uno"] == {"sitio": "uno.com", "raiz": "/var/www/uno.com/htdocs"}
+    assert uno["hallazgos"][0]["recurso"] == "de uno"
+    assert cerradas == ["u@vps"]
+
+
+def test_all_cada_sitio_con_su_remoto(monkeypatch):
+    r, remotos, _ = _todos(monkeypatch, [_por_sitio("uno")], "--json")
+    assert r.exit_code == 0, r.output
+    for sitio, dato in zip(_TRES, json.loads(r.stdout)["sitios"], strict=True):
+        assert dato["datos"]["uno"]["raiz"] == f"/var/www/{sitio}/htdocs"
+    assert [r.root for r in remotos[1:]] == [f"/var/www/{s}/htdocs" for s in _TRES]
+
+
+def test_all_el_servidor_se_mira_una_sola_vez(monkeypatch):
+    vistos = []
+    del_servidor = _hallazgo("medio", "disco /")
+    lista = [
+        _por_sitio("server", {"dos.com": [del_servidor]}, vistos),
+        _por_sitio("otro", None, vistos),
+    ]
+    r, _, _ = _todos(monkeypatch, lista)
+    assert r.exit_code == 2, r.output
+    assert [v for v in vistos if v[0] == "server"] == [("server", "dos.com")]
+    assert [s for n, s in vistos if n == "otro"] == list(_TRES)
+    assert r.stdout.count("disco /") == 1
+    assert r.stdout.index("Servidor") < r.stdout.index("disco /") < r.stdout.index("uno.com")
+    # Lo del servidor no se le cuenta a ningún sitio.
+    assert all("sin hallazgos" in l for l in _lineas_de(r.stdout).values())
+
+
+def test_all_el_servidor_en_json(monkeypatch):
+    lista = [_por_sitio("server", {"dos.com": [_hallazgo("alto", "disco /")]})]
+    r, _, _ = _todos(monkeypatch, lista, "--json")
+    assert r.exit_code == 2, r.output
+    salida = json.loads(r.stdout)
+    assert salida["servidor"]["datos"]["server"]["sitio"] == "dos.com"
+    assert salida["servidor"]["hallazgos"][0]["recurso"] == "disco /"
+    assert all(s["hallazgos"] == [] and s["datos"] == {} for s in salida["sitios"])
+
+
+def test_all_si_el_primero_no_se_abre_el_servidor_se_mira_desde_otro(monkeypatch):
+    vistos = []
+    r, _, _ = _todos(
+        monkeypatch, [_por_sitio("server", vistos=vistos)], reglas=[_sin_permisos("dos.com")]
+    )
+    assert r.exit_code == 2, r.output
+    assert vistos == [("server", "tres.com")]
+    assert "solo se ha mirado el servidor" in _lineas_de(r.stdout)["uno.com"]
+
+
+def test_all_sin_ningun_sitio_abierto_el_servidor_no_sale_como_bueno(monkeypatch):
+    r, _, _ = _todos(
+        monkeypatch, [_por_sitio("server")], reglas=[_sin_permisos(s) for s in _TRES]
+    )
+    assert r.exit_code == 2, r.output
+    assert "Sin hallazgos." not in r.stdout
+    assert "server: no se pudo revisar" in r.stdout
+
+
+def test_all_una_linea_por_sitio_con_las_cuentas_y_lo_mas_grave(monkeypatch):
+    hallazgos = {
+        "uno.com": [
+            _hallazgo("medio", "php", "caduca pronto"),
+            _hallazgo("alto", "plugin x", "fallo conocido"),
+            _hallazgo("medio", "disco", "lleno"),
+            _hallazgo("bajo", "meta", "huérfanos"),
+        ],
+        "dos.com": [_hallazgo("alto", "a\x1b[31m", "b"), _hallazgo("alto", "c", "d")],
+    }
+    r, _, _ = _todos(monkeypatch, [_por_sitio("uno", hallazgos)])
+    assert r.exit_code == 2, r.output
+    lineas = {s: " ".join(l.split()) for s, l in _lineas_de(r.stdout).items()}
+    assert lineas == {
+        "uno.com": "uno.com 1 alto, 2 medios · plugin x: fallo conocido",
+        "dos.com": "dos.com 2 altos, 0 medios · a: b",
+        "tres.com": "tres.com 0 altos, 0 medios · sin hallazgos",
+    }
+
+
+def test_all_lo_que_no_se_pudo_mirar_se_dice_aunque_el_sitio_responda(monkeypatch):
+    lista = [
+        _por_sitio("uno", lanza={"uno.com": WieError("no terminó")}),
+        _por_sitio("dos", {"dos.com": [_hallazgo("bajo", "meta", "huérfanos")]},
+                   lanza={"tres.com": WieError("no terminó")}),
+    ]
+    r, _, _ = _todos(monkeypatch, lista)
+    assert r.exit_code == 0, r.output
+    lineas = _lineas_de(r.stdout)
+    assert "sin hallazgos" not in lineas["uno.com"] and "no se pudo revisar" in lineas["uno.com"]
+    assert "sin hallazgos" not in lineas["tres.com"] and "no se pudo revisar" in lineas["tres.com"]
+    assert lineas["dos.com"].endswith("meta: huérfanos")
+
+
+def test_all_si_quedan_cosas_sin_mirar_detras_de_un_hallazgo_se_cuentan(monkeypatch):
+    lista = [
+        _por_sitio("uno", {"uno.com": [_hallazgo("alto", "x", "mal")]}),
+        _por_sitio("dos", lanza={"uno.com": WieError("no terminó")}),
+    ]
+    r, _, _ = _todos(monkeypatch, lista)
+    assert _lineas_de(r.stdout)["uno.com"].endswith("x: mal · 1 sin comprobar")
+
+
+def test_all_si_se_corta_la_conexion_el_sitio_no_sale_como_bueno(monkeypatch):
+    def cortar(s):
+        if s.dominio != "tres.com":
+            return {}
+        s.remoto.reglas = [("true", 255, "")]
+        raise WieError("se cortó")
+
+    corta = SimpleNamespace(NOMBRE="uno", recoger=cortar, interpretar=lambda d, hoy: [])
+    # El segundo no usa la conexión y sale bien: aun así no se sabe nada del sitio.
+    r, _, _ = _todos(monkeypatch, [corta, _por_sitio("dos")])
+    assert r.exit_code == 2, r.output
+    lineas = _lineas_de(r.stdout)
+    assert "no se pudo revisar" in lineas["tres.com"] and "conexión" in lineas["tres.com"]
+    assert "sin hallazgos" in lineas["uno.com"]
+
+
+def test_all_wordpress_que_no_carga_es_alto_y_no_un_fallo_de_la_revision(monkeypatch):
+    necesita = _por_sitio("uno")
+    necesita.NECESITA_WORDPRESS = True
+    r, _, _ = _todos(monkeypatch, [necesita], "--json", reglas=[(_SIN_PLUGINS, 255, "")])
+    assert r.exit_code == 2, r.output
+    for sitio in json.loads(r.stdout)["sitios"]:
+        assert sitio["error"] is None
+        assert sitio["hallazgos"][0]["orden"] == f"wie rescue {sitio['sitio']}"
+
+
+def test_all_el_dominio_sale_del_home_si_la_ruta_no_lo_dice(monkeypatch):
+    info = _INFO + "WIE\thome\thttps://www.cpanel.com\n"
+    r, _, _ = _todos(
+        monkeypatch, [_por_sitio("uno")], candidatos=_candidato("cuenta", "public_html"), info=info
+    )
+    assert r.exit_code == 0, r.output
+    assert "cpanel.com" in _lineas_de(r.stdout)
+
+
+def test_all_sin_dominio_se_muestra_la_ruta_como_no_revisado(monkeypatch):
+    r, _, _ = _todos(
+        monkeypatch, [_por_sitio("uno")], candidatos=_candidato("cuenta", "public_html")
+    )
+    assert r.exit_code == 2, r.output
+    (linea,) = [l for l in r.stdout.splitlines() if "/var/www/cuenta/public_html" in l]
+    assert "no se pudo revisar" in linea and "dominio" in linea
+
+
+def test_all_un_dominio_repetido_se_distingue_por_la_ruta(monkeypatch):
+    candidatos = _candidato("uno.com") + _candidato("uno.com", "public_html")
+    info = _INFO + "WIE\thome\thttps://uno.com\n"
+    r, _, _ = _todos(monkeypatch, [_por_sitio("uno")], candidatos=candidatos, info=info)
+    lineas = [l for l in r.stdout.splitlines() if l.startswith("uno.com")]
+    assert len(lineas) == 2
+    assert "(/var/www/uno.com/htdocs)" in lineas[0]
+    assert "(/var/www/uno.com/public_html)" in lineas[1]
+
+
+@pytest.mark.parametrize("args", [(), ("--json",)])
+def test_all_con_un_sitio_escrito_no_conecta(monkeypatch, args):
+    r, remotos, cerradas = _todos(
+        monkeypatch, [_por_sitio("uno")],
+        orden=["check", "u@vps", "uno.com", "--all", *args],
+    )
+    assert r.exit_code == 1, r.output
+    assert "--all" in (r.stdout if args else r.stderr)
+    assert remotos == [] and cerradas == []
+
+
+def test_all_desde_un_dominio_guardado_no_guarda_los_demas(monkeypatch):
+    sites.recordar("uno.com", "u@vps", None, None)
+    r, _, cerradas = _todos(
+        monkeypatch, [_por_sitio("uno")], orden=["check", "uno.com", "--all"]
+    )
+    assert r.exit_code == 0, r.output
+    assert cerradas == ["u@vps"] and set(_lineas_de(r.stdout)) == set(_TRES)
+    assert list(sites.leer()) == ["uno.com"]
+
+
+def test_all_busca_tambien_con_sudo_y_no_repite_sitios(monkeypatch):
+    r, remotos, _ = _todos(monkeypatch, [_por_sitio("uno")], "--json")
+    busquedas = [script for script, _ in remotos[0].llamadas if "CANDIDATE" in script]
+    assert len(busquedas) == 2 and busquedas[1].startswith("sudo -n ")
+    assert len(json.loads(r.stdout)["sitios"]) == 3
+
+
+@pytest.mark.parametrize("args", [(), ("--json",)])
+@pytest.mark.parametrize(
+    "respuesta, motivo", [((0, ""), "ningún WordPress"), ((255, ""), "conexión")]
+)
+def test_all_sin_lista_de_sitios_es_un_error(monkeypatch, args, respuesta, motivo):
+    r, _, cerradas = _todos(
+        monkeypatch, [_por_sitio("uno")], *args, reglas=[("CANDIDATE", *respuesta)]
+    )
+    assert r.exit_code == 1, r.output
+    assert motivo in (r.stdout if args else r.stderr)
+    assert cerradas == ["u@vps"]
+
+
+def test_all_un_dueno_root_no_ejecuta_wordpress(monkeypatch):
+    vistos = []
+    r, remotos, _ = _todos(
+        monkeypatch, [_por_sitio("uno", vistos=vistos)], dueno="WIE\tuid\t0\n"
+    )
+    assert r.exit_code == 2, r.output
+    assert vistos == []
+    assert all("root" in l for l in _lineas_de(r.stdout).values())
+    assert not any("prefix_line" in script for x in remotos for script, _ in x.llamadas)
+
+
+def test_all_con_only_solo_mira_los_pedidos(monkeypatch):
+    vistos = []
+    lista = [_por_sitio(n, vistos=vistos) for n in ("server", "uno", "dos")]
+    r, _, _ = _todos(monkeypatch, lista, "--only", "dos")
+    assert r.exit_code == 0, r.output
+    assert vistos == [("dos", s) for s in _TRES]
+    assert "Servidor" not in r.stdout
+
+
+def test_all_un_corte_que_el_inspector_se_traga_tambien_cuenta_como_fallo(monkeypatch):
+    def recoger(s):
+        if s.dominio == "tres.com":
+            s.remoto.reglas = [("true", 255, "")]
+        return {"sitio": s.dominio}
+
+    def interpretar(datos, hoy):
+        if datos["sitio"] != "tres.com":
+            return []
+        return [Hallazgo("registros", "sin comprobar", "no pude leerlos", "desconocido", "info", "x")]
+
+    traga = SimpleNamespace(NOMBRE="uno", recoger=recoger, interpretar=interpretar)
+    r, _, _ = _todos(monkeypatch, [traga])
+    assert r.exit_code == 2, r.output
+    linea = _lineas_de(r.stdout)["tres.com"]
+    assert "no se pudo revisar" in linea and "conexión" in linea
+
+
+# Un sitio colgado no detiene `--all`
+
+
+def test_all_un_sitio_colgado_al_abrirlo_no_detiene_a_los_demas(monkeypatch):
+    limites = []
+
+    class Colgado(RemotoFalso):
+        def run(self, script, *, timeout=None, **kw):
+            if self.root and ("sudo_owner=" in script or "id -u -- " in script or "prefix_line" in script):
+                limites.append(timeout)
+            if "prefix_line" in script and self.root == "/var/www/tres.com/htdocs":
+                assert 'WIE_LIMITE="timeout -k 5 ' in script
+                if timeout:  # sin límite se quedaría esperando para siempre
+                    raise WieError("el VPS tardó demasiado en responder.")
+            return super().run(script, timeout=timeout, **kw)
+
+    monkeypatch.setattr(sys.modules[__name__], "RemotoFalso", Colgado)
+    r, _, cerradas = _todos(monkeypatch, [_por_sitio("uno")])
+    assert r.exit_code == 2, r.output
+    lineas = _lineas_de(r.stdout)
+    assert set(lineas) == set(_TRES)
+    assert "no se pudo revisar" in lineas["tres.com"] and "tardó demasiado" in lineas["tres.com"]
+    assert "sin hallazgos" in lineas["uno.com"] and "sin hallazgos" in lineas["dos.com"]
+    assert len(limites) == 9 and all(limites)  # las tres órdenes de cada sitio
+    assert cerradas == ["u@vps"]
+
+
+def test_abrir_un_solo_sitio_sigue_sin_limite(monkeypatch):
+    r, remoto, _ = _check(monkeypatch, [_inspector("uno")])
+    assert r.exit_code == 0, r.output
+    assert not any('WIE_LIMITE="' in script for script, _ in remoto.llamadas)
+
+
+_CON_SH = pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("sh"), reason="hace falta un sh de Unix"
+)
+
+
+def _ejecutable(ruta, texto):
+    ruta.write_text(f"#!/bin/sh\n{texto}\n")
+    ruta.chmod(0o755)
+
+
+@_CON_SH
+@pytest.mark.parametrize("limite", [75, None])
+def test_con_limite_cada_orden_de_wp_cli_lleva_timeout_en_el_servidor(tmp_path, limite):
+    registro = tmp_path / "registro"
+    _ejecutable(tmp_path / "wp", ":")
+    _ejecutable(tmp_path / "timeout", f'echo "$@" >> "{registro}"\nshift 3\nexec "$@"')
+    s = sitio_falso([("sudo_owner=", 0, "WIE\towner\tdeploy\nWIE\tme\tdeploy\n"),
+                     ("id -u -- ", 0, "WIE\tuid\t33\n"), ("prefix_line", 0, "WIE\twpbin\twp\n")])
+    im._leer_sitio(s.remoto, sin_root=True, timeout=limite)
+    (script,) = [script for script, _ in s.remoto.llamadas if "prefix_line" in script]
+    r = subprocess.run(
+        ["sh", "-c", script], capture_output=True, text=True, check=False,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "HOME": str(tmp_path), "R": str(tmp_path),
+             "CFG": str(tmp_path / "no-hay")},
+    )
+    assert r.returncode == 0, r.stderr
+    if limite is None:
+        assert not registro.exists()
+        return
+    ordenes = registro.read_text().splitlines()
+    assert len(ordenes) == 4 and all(o.startswith("-k 5 60 ") for o in ordenes)
+    assert any(o.endswith("option get home") for o in ordenes)
+
+
+# `--all` no esconde lo ya confirmado
+
+
+def test_all_wordpress_que_no_carga_se_ve_aunque_lo_demas_falle(monkeypatch):
+    necesita = _por_sitio("uno")
+    necesita.NECESITA_WORDPRESS = True
+    lista = [necesita, _por_sitio("dos", lanza={"tres.com": WieError("no terminó")})]
+    reglas = [(_SIN_PLUGINS, 255, "")]
+    r, _, _ = _todos(monkeypatch, lista, reglas=reglas)
+    assert r.exit_code == 2, r.output
+    linea = _lineas_de(r.stdout)["tres.com"]
+    assert "1 alto, 0 medios · WordPress: WordPress no carga" in linea
+    assert linea.endswith("1 sin comprobar")
+
+
+@pytest.mark.parametrize("riesgo, cuentas", [("alto", "1 alto, 0 medios"), ("medio", "0 altos, 1 medio")])
+def test_all_un_corte_despues_no_esconde_el_hallazgo(monkeypatch, riesgo, cuentas):
+    def cortar(s):
+        if s.dominio == "tres.com":
+            s.remoto.reglas = [("true", 255, "")]
+            raise WieError("se cortó")
+        return {}
+
+    hallazgos = {"tres.com": [_hallazgo(riesgo, "plugin x", "fallo conocido")]}
+    corta = SimpleNamespace(NOMBRE="dos", recoger=cortar, interpretar=lambda d, hoy: [])
+    r, _, _ = _todos(monkeypatch, [_por_sitio("uno", hallazgos), corta])
+    assert r.exit_code == 2, r.output
+    linea = _lineas_de(r.stdout)["tres.com"]
+    assert f"{cuentas} · plugin x: fallo conocido" in linea
+    assert "no se pudo revisar: se cortó la conexión" in linea
+
+
+# La búsqueda de `--all` no se queda en 100
+
+
+@_CON_SH
+def test_all_busca_todos_los_sitios_aunque_pasen_de_cien(monkeypatch, tmp_path):
+    casa = tmp_path / "casa"
+    (casa / "aaa").mkdir(parents=True)
+    (casa / "aaa" / "wp-config.php").write_text("")  # suelto, sin wp-content
+    for n in range(120):
+        (casa / f"s{n:03}.com" / "wp-content").mkdir(parents=True)
+        (casa / f"s{n:03}.com" / "wp-config.php").write_text("")
+    _, remotos, _ = _todos(monkeypatch, [_por_sitio("uno")], "--only", "uno")
+    script = next(script for script, _ in remotos[0].llamadas if "CANDIDATE" in script)
+    assert "/var/www /home;" in script
+    r = subprocess.run(  # solo bajo la carpeta del test
+        ["sh", "-c", script.replace('"$HOME" /var/www /home;', '"$HOME";')],
+        capture_output=True, text=True, check=False,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(casa)},
+    )
+    assert r.stdout.count("CANDIDATE\t") == 120, r.stderr

@@ -22,10 +22,11 @@ Comandos que ya funcionan:
 | `wie backup <orden> <servidor>` | Salvas diarias, semanales y mensuales de los sitios del VPS, y restauración por fecha. |
 | `wie import <zip> <servidor>` | Importa ese zip por SSH en un VPS con un WordPress limpio: `wp-content`, base de datos, prefijo, URL, cachés y revisión del DNS. |
 | `wie cache <orden> <servidor>` | Ve y vacía las cachés de un solo sitio, y activa o quita su caché de objetos en Redis. |
+| `wie check <servidor> <sitio>` | Revisa un sitio y su servidor y dice qué está mal, sin cambiar nada. Con `--all`, todos los sitios del servidor. |
 
-Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): revisar un
-sitio, actualizarlo, limpiar la base de datos, SSL, PHP, rescate, ficheros,
-copia en Local, salvas externas e informe.
+Pendiente, ya diseñado en [docs/planes/](docs/planes/README.md): actualizar un
+sitio, limpiar la base de datos, SSL, PHP, rescate, ficheros, copia en Local,
+salvas externas e informe.
 
 Los comandos se llaman en inglés. Los nombres anteriores (`exportar`,
 `importar`, `como-migrar`, `salva` y sus órdenes, y las opciones `--dominio`,
@@ -174,6 +175,7 @@ uv tool uninstall wie            # desinstalar
 | `wie import` | Acceso SSH, WordPress limpio, WP-CLI, `tar` y `gzip`. |
 | `wie backup` | Linux con systemd, `sudo` sin contraseña (o root), WP-CLI, Python 3.10+ y MariaDB o MySQL. |
 | `wie cache` | Acceso SSH y WP-CLI. Para las páginas de nginx, root o `sudo` sin contraseña; para `redis-enable`, Redis. |
+| `wie check` | Acceso SSH y WP-CLI. Con root o `sudo` sin contraseña revisa además lo que solo root puede ver. |
 
 ### Para desarrollar
 
@@ -389,6 +391,60 @@ nada que deshacer. Tampoco repone `object-cache.php` si al quitarlo no se
 pudieron vaciar las claves del sitio (por ejemplo, sin prefijo): serviría datos
 antiguos, así que hay que usar `redis-enable`.
 
+## `wie check`
+
+Dice qué está mal en un sitio y en su servidor. Es de solo lectura: no cambia
+nada en el servidor. Pide algunas páginas del sitio, como un visitante.
+
+```bash
+wie check usuario@IP ejemplo.com                   # un sitio
+wie check ejemplo.com --only ssl,errors            # solo esos; sitio ya abierto antes
+wie check usuario@IP --all                         # todos los sitios del servidor
+wie check usuario@IP --all --json                  # lo mismo, en JSON
+```
+
+| `--only` | Qué mira |
+|---|---|
+| `server` | Servicios parados, disco, inodos, memoria y reinicio pendiente. Con root, `nginx -t` y procesos muertos por falta de memoria. |
+| `php` | Versión que usa el sitio y fin de su soporte, `memory_limit` y `max_input_vars`. Con root, `pm.max_children`. |
+| `wordpress` | Actualizaciones, fallos de seguridad conocidos, plugins retirados o sin versión en 2 años, ficheros oficiales alterados, PHP en `uploads`, `blog_public` y errores a la vista. |
+| `database` | Opciones que cargan solas y tablas dañadas. |
+| `cron` | Tareas atrasadas y acciones de Action Scheduler atrasadas o fallidas. |
+| `errors` | Errores de PHP del registro de nginx y de `wp-content/debug.log`, sin mostrar las líneas. |
+| `ssl` | Certificado, DNS, caducidad del dominio, SPF y DMARC. |
+| `backups` | Las salvas de `wie backup` o, si no hay, un plugin de copias activo. |
+| `web` | Portada, acceso, REST, algunas páginas y el tiempo de respuesta de la portada. |
+
+Cada hallazgo lleva su riesgo (alto, medio, bajo o info). Lo que no se pudo
+mirar sale como `info`, y sin root parte de la revisión no se hace. Si
+WordPress no carga, se avisa con riesgo alto y se salta lo que depende de él.
+
+Los hallazgos proponen a veces comandos que **todavía no existen**: `wie
+rescue`, `wie update`, `wie php`, `wie ssl`, `wie db`, `wie files` y `wie cron`.
+De momento eso se arregla a mano.
+
+**Con `--all`** busca los WordPress en el home, `/var/www` y `/home`, mira el
+servidor una sola vez (desde el primer sitio que se deja abrir) y da una línea
+por sitio: cuántos hallazgos altos y medios tiene y el más grave. Un sitio que
+no se puede revisar, también si está colgado, aparece como «no se pudo revisar»
+(junto a lo alto o medio que ya se hubiera visto) y no detiene a los demás.
+No se escribe `[sitio]`, y los sitios no se guardan en `wie sites`. El detalle
+se ve con `wie check usuario@IP ejemplo.com` (con los mismos `-i` y `-p`).
+
+El JSON de un sitio es `{"command": "check", "sitio", "fecha", "datos",
+"hallazgos"}`. El de `--all` es `{"command": "check", "servidor": {"datos",
+"hallazgos"}, "sitios": [{"sitio", "ruta", "error", "fecha", "datos",
+"hallazgos"}]}`; `error` es `null` si el sitio se pudo revisar.
+
+Sale con `2` si hay algún hallazgo alto o medio (con `--all`, también si algún
+sitio no se pudo revisar), con `1` si hay un error y con `0` en otro caso.
+
+**Qué sale de tu computadora:** los nombres cortos (slug) de plugins y temas a
+[wpvulnerability.net](https://www.wpvulnerability.com/) y a la API de
+wordpress.org, y el dominio a las consultas de DNS (`1.1.1.1`) y al registro
+(RDAP). También se consultan las fechas de PHP en endoflife.date. Las
+respuestas de WPVulnerability se guardan 24 horas en `~/.wie/cache/vuln/`.
+
 ## Colores y códigos de salida
 
 Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
@@ -403,7 +459,7 @@ Con terminal, el CLI usa esta paleta (constantes `COLOR_*` en
 | Advertencia | `#E5A94D` |
 | Error | `#F16B6B` |
 
-Códigos de salida: `0` bien, `1` error, `2` hallazgos o nada que hacer
+Códigos de salida: `0` bien, `1` error, `2` hallazgos que atender o nada que hacer
 (sin selección, sin resultados, cancelado antes de descargar o de importar),
 `130` importación cancelada con Ctrl+C.
 
@@ -431,10 +487,12 @@ pytest            # tests con fixtures; SSH/scp/tar se simulan, nunca red real
 
 Estructura: el código vive en [wie/cli.py](wie/cli.py) y
 [wie/importar.py](wie/importar.py) y [wie/salva.py](wie/salva.py), con el
-programa que corre en el VPS en [wie/servidor/](wie/servidor/). Los paquetes
-`wie/inspectors`, `wie/site`, `wie/report`, `wie/rebuild`, `wie/compare` y
+programa que corre en el VPS en [wie/servidor/](wie/servidor/). `wie check`
+está en [wie/check.py](wie/check.py), con un inspector independiente y sus
+tests por cada cosa que mira en [wie/inspectors/](wie/inspectors/). Los
+paquetes `wie/site`, `wie/report`, `wie/rebuild`, `wie/compare` y
 `wie/knowledge` son la estructura prevista por el briefing (§6) y están
-todavía vacíos; cada inspector será independiente y tendrá sus tests.
+todavía vacíos.
 
 Documentación del proyecto:
 
